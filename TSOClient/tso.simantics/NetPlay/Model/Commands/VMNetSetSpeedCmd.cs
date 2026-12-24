@@ -4,11 +4,13 @@ namespace FSO.SimAntics.NetPlay.Model.Commands
 {
     public class VMNetSetSpeedCmd : VMNetCommandBodyAbstract
     {
+        public const int ULTRA_SPEED = 6;
+
         public int SpeedMultiplier;
 
         public static bool IsValidSpeed(int speed)
         {
-            return speed == 0 || speed == 1 || speed == 3 || speed == 10;
+            return speed == 0 || speed == 1 || speed == 3 || speed == ULTRA_SPEED;
         }
 
         public override bool Execute(VM vm, VMAvatar caller)

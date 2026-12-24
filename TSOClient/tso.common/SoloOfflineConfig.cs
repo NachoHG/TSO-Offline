@@ -18,6 +18,9 @@ namespace FSO.Common
         [JsonProperty("disableMultiplayerTimeouts")]
         public bool DisableMultiplayerTimeouts { get; set; } = true;
 
+        [JsonProperty("autoPauseInBuyBuild")]
+        public bool AutoPauseInBuyBuild { get; set; } = true;
+
         public SoloOfflineConfig Clone()
         {
             return new SoloOfflineConfig
@@ -25,6 +28,7 @@ namespace FSO.Common
                 Enabled = Enabled,
                 EnableSpeedControls = EnableSpeedControls,
                 DisableMultiplayerTimeouts = DisableMultiplayerTimeouts,
+                AutoPauseInBuyBuild = AutoPauseInBuyBuild,
             };
         }
     }

@@ -12,6 +12,7 @@ using FSO.Client.UI.Panels.CityPainter;
 using FSO.Client.UI.Panels.Neighborhoods;
 using FSO.Client.UI.Panels.WorldUI;
 using FSO.Client.Utils;
+using FSO.Common;
 using FSO.Common.Domain.Realestate;
 using FSO.Common.Domain.RealestateDomain;
 using FSO.Common.Model;
@@ -106,9 +107,31 @@ namespace FSO.Client.UI.Screens
             }
         }
 
-        public void ChangeSpeedTo(int speed)
+        private bool AutoPausedForBuyBuild = false;
+        private int? PreBuyBuildSpeedLevel = null;
+
+        public bool AutoPauseInBuyBuildEnabled
         {
-            // 0 = pause (0x), 1 = 1x, 2 = 2x (3x ticks), 3 = 3x (10x ticks)
+            get
+            {
+                if (!CanControlSpeed) return false;
+                var soloCfg = FSOFacade.Controller?.ActiveServerConfig?.SoloOffline
+                    ?? ClientArchiveConfiguration.Default.SoloOffline;
+                return soloCfg?.AutoPauseInBuyBuild ?? true;
+            }
+        }
+
+        public static int MultiplierToSpeedLevel(int multiplier)
+        {
+            if (multiplier <= 0) return 0;
+            if (multiplier == 1) return 1;
+            if (multiplier == 3) return 2;
+            return 3;
+        }
+
+        public void ChangeSpeedTo(int speed, bool playSound = true, bool playFallbackClick = true, bool fromAutoPause = false)
+        {
+            // 0 = pause (0x), 1 = 1x, 2 = 2x (3x ticks), 3 = 3x (ULTRA_SPEED ticks)
             if (!CanControlSpeed) return;
 
             int targetMul = speed switch
@@ -116,58 +139,106 @@ namespace FSO.Client.UI.Screens
                 0 => 0,
                 1 => 1,
                 2 => 3,
-                3 => 10,
+                3 => VMNetSetSpeedCmd.ULTRA_SPEED,
                 _ => -1
             };
-            if (targetMul == -1 || vm.SpeedMultiplier == targetMul) return;
+            if (targetMul == -1) return;
 
-            string sfx = null;
-            switch (vm.SpeedMultiplier)
+            if (!fromAutoPause && AutoPausedForBuyBuild)
             {
-                case 0:
-                    sfx = speed switch
-                    {
-                        1 => UISounds.SpeedPTo1,
-                        2 => UISounds.SpeedPTo2,
-                        3 => UISounds.SpeedPTo3,
-                        _ => null
-                    };
-                    break;
-                case 1:
-                    sfx = speed switch
-                    {
-                        0 => UISounds.Speed1ToP,
-                        2 => UISounds.Speed1To2,
-                        3 => UISounds.Speed1To3,
-                        _ => null
-                    };
-                    break;
-                case 3:
-                    sfx = speed switch
-                    {
-                        0 => UISounds.Speed2ToP,
-                        1 => UISounds.Speed2To1,
-                        3 => UISounds.Speed2To3,
-                        _ => null
-                    };
-                    break;
-                case 10:
-                    sfx = speed switch
-                    {
-                        0 => UISounds.Speed3ToP,
-                        1 => UISounds.Speed3To1,
-                        2 => UISounds.Speed3To2,
-                        _ => null
-                    };
-                    break;
+                // Respect manual speed changes while in Buy/Build so returning to Live does not override them.
+                AutoPausedForBuyBuild = false;
+                PreBuyBuildSpeedLevel = null;
             }
 
-            if (sfx == null || HITVM.Get().PlaySoundEvent(sfx) == null)
+            if (vm.SpeedMultiplier == targetMul) return;
+
+            if (playSound)
             {
-                HITVM.Get().PlaySoundEvent(UISounds.Click);
+                string sfx = null;
+                switch (vm.SpeedMultiplier)
+                {
+                    case 0:
+                        sfx = speed switch
+                        {
+                            1 => UISounds.SpeedPTo1,
+                            2 => UISounds.SpeedPTo2,
+                            3 => UISounds.SpeedPTo3,
+                            _ => null
+                        };
+                        break;
+                    case 1:
+                        sfx = speed switch
+                        {
+                            0 => UISounds.Speed1ToP,
+                            2 => UISounds.Speed1To2,
+                            3 => UISounds.Speed1To3,
+                            _ => null
+                        };
+                        break;
+                    case 3:
+                        sfx = speed switch
+                        {
+                            0 => UISounds.Speed2ToP,
+                            1 => UISounds.Speed2To1,
+                            3 => UISounds.Speed2To3,
+                            _ => null
+                        };
+                        break;
+                    case VMNetSetSpeedCmd.ULTRA_SPEED:
+                        sfx = speed switch
+                        {
+                            0 => UISounds.Speed3ToP,
+                            1 => UISounds.Speed3To1,
+                            2 => UISounds.Speed3To2,
+                            _ => null
+                        };
+                        break;
+                }
+
+                if ((sfx == null || HITVM.Get().PlaySoundEvent(sfx) == null) && playFallbackClick)
+                {
+                    HITVM.Get().PlaySoundEvent(UISounds.Click);
+                }
             }
 
             vm.SendCommand(new VMNetSetSpeedCmd { SpeedMultiplier = targetMul });
+        }
+
+        public void OnUcpPanelChanged(int oldPanel, int newPanel)
+        {
+            if (vm == null) return;
+            bool wasBuyBuild = oldPanel == 2 || oldPanel == 3;
+            bool isBuyBuild = newPanel == 2 || newPanel == 3;
+            bool isLive = newPanel == 1 || newPanel == -1;
+
+            if (!wasBuyBuild && isBuyBuild)
+            {
+                if (AutoPauseInBuyBuildEnabled && !AutoPausedForBuyBuild)
+                {
+                    if (vm.SpeedMultiplier > 0)
+                    {
+                        PreBuyBuildSpeedLevel = MultiplierToSpeedLevel(vm.SpeedMultiplier);
+                        AutoPausedForBuyBuild = true;
+                        ChangeSpeedTo(0, playSound: false, playFallbackClick: false, fromAutoPause: true);
+                    }
+                    else
+                    {
+                        AutoPausedForBuyBuild = false;
+                        PreBuyBuildSpeedLevel = null;
+                    }
+                }
+            }
+            else if (isLive && AutoPausedForBuyBuild)
+            {
+                int restoreLevel = PreBuyBuildSpeedLevel ?? 1;
+                AutoPausedForBuyBuild = false;
+                PreBuyBuildSpeedLevel = null;
+                if (CanControlSpeed && vm.SpeedMultiplier <= 0)
+                {
+                    ChangeSpeedTo(restoreLevel, playSound: false, playFallbackClick: false, fromAutoPause: true);
+                }
+            }
         }
 
         private int m_ZoomLevel;
@@ -443,8 +514,8 @@ namespace FSO.Client.UI.Screens
             World?.GameResized();
             TransitionWorld?.GameResized();
             var oldPanel = ucp.CurrentPanel;
-            ucp.SetPanel(-1);
-            ucp.SetPanel(oldPanel);
+            ucp.SetPanel(-1, true);
+            ucp.SetPanel(oldPanel, true);
             CityTooltipHitArea.SetSize(ScreenWidth, ScreenHeight);
         }
 
@@ -790,7 +861,9 @@ namespace FSO.Client.UI.Screens
             Driver.OnClientCommand -= VMSendCommand;
             LotControl.Dispose();
             this.Remove(LotControl);
-            ucp.SetPanel(-1);
+            AutoPausedForBuyBuild = false;
+            PreBuyBuildSpeedLevel = null;
+            ucp.SetPanel(-1, true);
             ucp.SetInLot(false);
 
             if (localTransition)

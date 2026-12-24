@@ -1292,6 +1292,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 long nextLotSaveMs = LOT_SAVE_PERIOD_MS;
                 long nextAvatarSaveMs = AVATAR_SAVE_PERIOD_MS;
                 long nextKeepAliveMs = KEEP_ALIVE_PERIOD_MS;
+                List<VMAvatar> soloPreTickAvatars = new List<VMAvatar>();
 
                 while (true)
                 {
@@ -1328,16 +1329,18 @@ namespace FSO.Server.Servers.Lot.Domain
                     }
                     else
                     {
-                        preTickAvatars = Lot.Context.ObjectQueries.AvatarsByPersist.Values.ToList();
+                        soloPreTickAvatars.Clear();
+                        soloPreTickAvatars.AddRange(Lot.Context.ObjectQueries.AvatarsByPersist.Values);
                         int targetSpeed = Lot.AllowSpeedControl ? Lot.SpeedMultiplier : 1;
-                        int ticksToRun = targetSpeed <= 0 ? 1 : Math.Min(targetSpeed, 10);
+                        int ticksToRun = targetSpeed <= 0 ? 1 : Math.Min(targetSpeed, VMNetSetSpeedCmd.ULTRA_SPEED);
                         long sliceStartMs = timeKeeper.ElapsedMilliseconds;
                         VMDriver.BatchBroadcast = true;
                         try
                         {
                             for (int t = 0; t < ticksToRun; t++)
                             {
-                                preTickAvatars = Lot.Context.ObjectQueries.AvatarsByPersist.Values.ToList();
+                                soloPreTickAvatars.Clear();
+                                soloPreTickAvatars.AddRange(Lot.Context.ObjectQueries.AvatarsByPersist.Values);
                                 try
                                 {
                                     Lot.Tick();
@@ -1356,14 +1359,22 @@ namespace FSO.Server.Servers.Lot.Domain
                                     return; //background thread has already released all our avatars and our claim. exit immediately.
                                 }
 
-                                var killedThisTick = preTickAvatars.Where(x => x.KillTimeout == 1);
-                                if (killedThisTick.Any())
+                                List<VMAvatar> killedThisTick = null;
+                                for (int a = 0; a < soloPreTickAvatars.Count; a++)
+                                {
+                                    if (soloPreTickAvatars[a].KillTimeout == 1)
+                                    {
+                                        killedThisTick ??= new List<VMAvatar>();
+                                        killedThisTick.Add(soloPreTickAvatars[a]);
+                                    }
+                                }
+                                if (killedThisTick != null)
                                 {
                                     SaveAvatars(killedThisTick, true);
                                 }
 
                                 if (Lot.SpeedMultiplier != targetSpeed) break;
-                                if (t + 1 < ticksToRun && (timeKeeper.ElapsedMilliseconds - sliceStartMs) >= 25) break;
+                                if (t + 1 < ticksToRun && (timeKeeper.ElapsedMilliseconds - sliceStartMs) >= 28) break;
                             }
                         }
                         finally
@@ -1371,6 +1382,7 @@ namespace FSO.Server.Servers.Lot.Domain
                             VMDriver.BatchBroadcast = false;
                             if (Lot != null && !Lot.Aborting) VMDriver.FlushBroadcast(Lot);
                         }
+                        preTickAvatars = soloPreTickAvatars;
                     }
 
                     var noRoomies = !IsSpectatorMode

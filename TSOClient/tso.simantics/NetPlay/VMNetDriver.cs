@@ -12,6 +12,9 @@ namespace FSO.SimAntics.NetPlay
         public abstract void SendCommand(VMNetCommandBodyAbstract cmd);
         public abstract void SendDirectCommand(uint pid, VMNetCommandBodyAbstract cmd);
         public virtual void OnSpeedChanged(int newSpeed) { }
+        public virtual bool SoloOfflineActive => false;
+        public bool LastTickExecuted { get; protected set; } = true;
+        public bool LastTickHitBudget { get; protected set; } = false;
 
         public abstract bool Tick(VM vm);
         public abstract string GetUserIP(uint uid);

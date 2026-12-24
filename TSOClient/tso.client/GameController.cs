@@ -611,6 +611,8 @@ namespace FSO.Client
             return Server != null;
         }
 
+        public ArchiveConfiguration ActiveServerConfig => Server?.Config;
+
         public void CloseServer(Action callback)
         {
             if (Server != null)

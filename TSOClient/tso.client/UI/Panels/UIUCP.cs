@@ -97,7 +97,12 @@ namespace FSO.Client.UI.Panels
         /// </summary>
         public UILabel TimeText { get; set; }
         public UILabel MoneyText { get; set; }
-        private UILabel SpeedLabel;
+
+        private UIContainer SpeedControlsContainer;
+        private UIButton SpeedPauseButton;
+        private UIButton Speed1Button;
+        private UIButton Speed2Button;
+        private UIButton Speed3Button;
 
         private UIContainer Panel;
         public int CurrentPanel;
@@ -144,17 +149,20 @@ namespace FSO.Client.UI.Panels
             MoneyText.CaptionStyle = TimeText.CaptionStyle.Clone();
             MoneyText.CaptionStyle.Shadow = true;
 
-            SpeedLabel = new UILabel();
-            SpeedLabel.X = TimeText.X;
-            SpeedLabel.Y = TimeText.Y + 14;
-            SpeedLabel.Size = new Vector2(TimeText.Size.X, 13);
-            SpeedLabel.Alignment = TextAlignment.Center | TextAlignment.Middle;
-            SpeedLabel.CaptionStyle = TimeText.CaptionStyle.Clone();
-            SpeedLabel.CaptionStyle.Size = 7;
-            SpeedLabel.CaptionStyle.Shadow = true;
-            SpeedLabel.Caption = "";
-            SpeedLabel.Visible = false;
-            Add(SpeedLabel);
+            var customUI = Content.Content.Get().CustomUI;
+            var gd = GameFacade.GraphicsDevice;
+
+            SpeedControlsContainer = new UIContainer { Visible = false };
+            SpeedPauseButton = CreateSpeedButton(customUI.Get("archive_speed_pause.png").Get(gd), 119, 168, "Pausa (P)", 0);
+            Speed1Button = CreateSpeedButton(customUI.Get("archive_speed_1x.png").Get(gd), 137, 168, "Velocidad normal (1)", 1);
+            Speed2Button = CreateSpeedButton(customUI.Get("archive_speed_2x.png").Get(gd), 155, 168, "Velocidad rápida (2)", 2);
+            Speed3Button = CreateSpeedButton(customUI.Get("archive_speed_3x.png").Get(gd), 173, 168, "Velocidad ultra (3)", 3);
+
+            SpeedControlsContainer.Add(SpeedPauseButton);
+            SpeedControlsContainer.Add(Speed1Button);
+            SpeedControlsContainer.Add(Speed2Button);
+            SpeedControlsContainer.Add(Speed3Button);
+            DynamicOverlay.Add(SpeedControlsContainer);
 
             CurrentPanel = -1;
 
@@ -452,36 +460,15 @@ namespace FSO.Client.UI.Panels
             TimeText.Caption = hour.ToString() + ":" + ZeroPad(min.ToString(), 2) + " " + suffix;
             MoneyText.Caption = "$" + Game.VisualBudget.ToString("##,#0");
 
-            if (Game is CoreGameScreen coreGame && coreGame.CanControlSpeed && Background.Visible)
+            bool showSpeedControls = Game is CoreGameScreen coreGame && coreGame.CanControlSpeed && Background.Visible;
+            SetSpeedControlsVisible(showSpeedControls);
+            if (showSpeedControls)
             {
-                SpeedLabel.Visible = true;
-                switch (Game.vm.SpeedMultiplier)
-                {
-                    case <= 0:
-                        SpeedLabel.Caption = "PAUSA";
-                        SpeedLabel.CaptionStyle.Color = new Color(255, 130, 90);
-                        break;
-                    case 1:
-                        SpeedLabel.Caption = "1x";
-                        SpeedLabel.CaptionStyle.Color = TimeText.CaptionStyle.Color;
-                        break;
-                    case 3:
-                        SpeedLabel.Caption = "2x";
-                        SpeedLabel.CaptionStyle.Color = new Color(140, 230, 255);
-                        break;
-                    case 10:
-                        SpeedLabel.Caption = "3x";
-                        SpeedLabel.CaptionStyle.Color = new Color(130, 255, 150);
-                        break;
-                    default:
-                        SpeedLabel.Caption = $"{Game.vm.SpeedMultiplier}x";
-                        SpeedLabel.CaptionStyle.Color = Color.White;
-                        break;
-                }
-            }
-            else if (SpeedLabel != null)
-            {
-                SpeedLabel.Visible = false;
+                int speed = Game.vm.SpeedMultiplier;
+                SpeedPauseButton.Selected = speed <= 0;
+                Speed1Button.Selected = speed == 1;
+                Speed2Button.Selected = speed == 3;
+                Speed3Button.Selected = speed >= VMNetSetSpeedCmd.ULTRA_SPEED;
             }
 
             AdvanceFlashing(InboxFlashing, ref InboxFlashTime, PhoneButton);
@@ -637,7 +624,35 @@ namespace FSO.Client.UI.Panels
                 >= VMTSOAvatarPermissions.Roommate;
         }
 
-        public void SetPanel(int newPanel) {
+        private UIButton CreateSpeedButton(Texture2D texture, float x, float y, string tooltip, int speedLevel)
+        {
+            var btn = new UIButton(texture)
+            {
+                ImageStates = 4,
+                X = x,
+                Y = y,
+                Tooltip = tooltip,
+                Visible = false
+            };
+            btn.OnButtonClick += (b) =>
+            {
+                (Game as CoreGameScreen)?.ChangeSpeedTo(speedLevel, playSound: true, playFallbackClick: false);
+            };
+            return btn;
+        }
+
+        private void SetSpeedControlsVisible(bool visible)
+        {
+            if (SpeedControlsContainer == null) return;
+            SpeedControlsContainer.Visible = visible;
+            SpeedPauseButton.Visible = visible;
+            Speed1Button.Visible = visible;
+            Speed2Button.Visible = visible;
+            Speed3Button.Visible = visible;
+        }
+
+        public void SetPanel(int newPanel, bool suppressAutoPause = false) {
+            int previousPanel = CurrentPanel;
             GameFacade.Cursor.SetCursor(CursorType.Hourglass);
 
             OptionsModeButton.Selected = false;
@@ -721,7 +736,7 @@ namespace FSO.Client.UI.Panels
                         Panel = new UIOptions();
                         Panel.X = 177;
                         Panel.Y = 96;
-                        DynamicOverlay.Add(Panel);
+                        DynamicOverlay.AddAt(0, Panel);
                         OptionsModeButton.Selected = true;
                         SetFocus(UCPFocusMode.ActiveTab);
                         break;
@@ -735,7 +750,7 @@ namespace FSO.Client.UI.Panels
                         Game.LotControl.LiveMode = false;
                         Panel.X = 177;
                         Panel.Y = 96;
-                        DynamicOverlay.Add(Panel);
+                        DynamicOverlay.AddAt(0, Panel);
                         BuyModeButton.Selected = true;
                         SetFocus(UCPFocusMode.ActiveTab);
                         break;
@@ -749,7 +764,7 @@ namespace FSO.Client.UI.Panels
                         Game.LotControl.LiveMode = false;
                         Panel.X = 177;
                         Panel.Y = 96;
-                        DynamicOverlay.Add(Panel);
+                        DynamicOverlay.AddAt(0, Panel);
                         BuildModeButton.Selected = true;
                         SetFocus(UCPFocusMode.ActiveTab);
 
@@ -764,7 +779,7 @@ namespace FSO.Client.UI.Panels
 
                         Panel.X = 177;
                         Panel.Y = 87;
-                        DynamicOverlay.Add(Panel);
+                        DynamicOverlay.AddAt(0, Panel);
                         HouseModeButton.Selected = true;
                         SetFocus(UCPFocusMode.ActiveTab);
                         break;
@@ -773,7 +788,7 @@ namespace FSO.Client.UI.Panels
                         Panel = new UILiveMode(Game.LotControl);
                         Panel.X = 177;
                         Panel.Y = 61;
-                        DynamicOverlay.Add(Panel);
+                        DynamicOverlay.AddAt(0, Panel);
                         LiveModeButton.Selected = true;
                         SetFocus(UCPFocusMode.ActiveTab);
                         break;
@@ -788,6 +803,10 @@ namespace FSO.Client.UI.Panels
                 Remove(PanelBlocker);
                 PanelBlocker = null;
                 CurrentPanel = -1;
+            }
+            if (!suppressAutoPause && Game is CoreGameScreen coreScreen)
+            {
+                coreScreen.OnUcpPanelChanged(previousPanel, CurrentPanel);
             }
             GameFacade.Cursor.SetCursor(CursorType.Normal);
         }
@@ -837,9 +856,9 @@ namespace FSO.Client.UI.Panels
                 Remove(SelWallsPanel);
                 SelWallsPanel = null;
             }
-            if (isCityMode && SpeedLabel != null)
+            if (isCityMode)
             {
-                SpeedLabel.Visible = false;
+                SetSpeedControlsVisible(false);
             }
         }
 

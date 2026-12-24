@@ -314,13 +314,25 @@ namespace FSO.SimAntics
             var oldFrame = (GameTickNum * 30 * mul) / GameTickRate;
             GameTickNum++;
             var newFrame = (GameTickNum * 30 * mul) / GameTickRate;
-            for (int i = 0; i < newFrame - oldFrame; i++)
+            int targetTicks = newFrame - oldFrame;
+            bool ranAnyTick = false;
+            bool soloOffline = Driver?.SoloOfflineActive == true;
+            for (int i = 0; i < targetTicks; i++)
             {
                 Tick();
+                if (Driver != null && Driver.LastTickExecuted) ranAnyTick = true;
                 if (SpeedMultiplier <= 0 || SpeedMultiplier != startSpeed) break;
+                if (soloOffline && Driver != null && (!Driver.LastTickExecuted || Driver.LastTickHitBudget)) break;
             }
 
-            Fraction = ((GameTickNum * 30 * Math.Max(SpeedMultiplier, 0)) - (newFrame * GameTickRate)) / (float)GameTickRate;
+            if (soloOffline && targetTicks > 0 && !ranAnyTick && SpeedMultiplier > 0)
+            {
+                Fraction = 1f;
+            }
+            else
+            {
+                Fraction = ((GameTickNum * 30 * Math.Max(SpeedMultiplier, 0)) - (newFrame * GameTickRate)) / (float)GameTickRate;
+            }
             if (GameTickNum >= GameTickRate) GameTickNum = 0;
         }
 

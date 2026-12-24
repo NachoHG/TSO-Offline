@@ -32,6 +32,7 @@ namespace FSO.SimAntics.NetPlay.Drivers
         //todo: clean up everything in all of these classes.
 
         private bool IsSoloOffline => VMHook?.TSOState?.Flags.HasFlag(VMTSOLotStateFlags.SoloOffline) == true;
+        public override bool SoloOfflineActive => IsSoloOffline;
 
         public override void OnSpeedChanged(int newSpeed)
         {
@@ -92,6 +93,8 @@ namespace FSO.SimAntics.NetPlay.Drivers
         public override bool Tick(VM vm)
         {
             VMHook = vm;
+            LastTickExecuted = false;
+            LastTickHitBudget = false;
             DriverTickPhase++;
             HandleNet(); //handle messages queued by external networking
             if (OnClientCommand != null)
@@ -114,7 +117,13 @@ namespace FSO.SimAntics.NetPlay.Drivers
                 ? Math.Max(BufferSize, Math.Max(1, vm.SpeedMultiplier) * 2)
                 : BufferSize;
 
-            if (TickBuffer.Count > effectiveBuffer * 3)
+            if (soloOffline && vm.SpeedMultiplier > 1)
+            {
+                // Bounded catchup in SoloOffline fast speeds: avoids tickSpeed=2000 spikes
+                // and mid-play loading/catchup freezes.
+                tickSpeed = (TickBuffer.Count > effectiveBuffer * 3) ? 2 : 1;
+            }
+            else if (TickBuffer.Count > effectiveBuffer * 3)
                 tickSpeed = 2000;
             else if (TickBuffer.Count > effectiveBuffer * 2)
                 tickSpeed = 2;
@@ -157,6 +166,7 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
             // === END BUFFER SIZE MANAGEMENT ===
 
+            int timeBudgetMs = (soloOffline && vm.Ready && vm.SpeedMultiplier > 1) ? 12 : 66;
             for (int i = 0; i < tickSpeed && TickBuffer.Count > 0; i++)
             {
                 ExecutedAnything = true;
@@ -164,6 +174,7 @@ namespace FSO.SimAntics.NetPlay.Drivers
                 //Console.WriteLine($"CLIENT running tick [{tick.TickID}] with {string.Join(',', tick.Commands.Select(x => x.Type.ToString()))}");
                 RunningCatchup = tick.RunningCatchup;
                 InternalTick(vm, tick);
+                LastTickExecuted = true;
                 if (vm.FSOVAsyncLoading)
                 {
                     //we ran the load async, but not anything else
@@ -172,9 +183,14 @@ namespace FSO.SimAntics.NetPlay.Drivers
                     //so it does not need to be requeued
                     return false;
                 }
-                if (timer.ElapsedMilliseconds > 66)
+                if (timer.ElapsedMilliseconds > timeBudgetMs)
                 {
                     timer.Stop();
+                    if (soloOffline && vm.Ready && vm.SpeedMultiplier > 1)
+                    {
+                        LastTickHitBudget = true;
+                        return true;
+                    }
                     if (TickBuffer.Count > 30 || !vm.Context.Ready)
                     {
                         OnStateChange(2, tick.TickID / (float)(tick.TickID + TickBuffer.Count));
@@ -263,15 +279,15 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
                 if (IsSoloOffline && !runningCatchup && tick.Ticks.Count > 0)
                 {
-                    int packetTicks = Math.Max(BASE_TICKS_PER_PACKET, tick.Ticks.Count);
-                    if (packetTicks != TicksPerPacket)
+                    int expected = Math.Max(BASE_TICKS_PER_PACKET, Math.Max(1, VMHook?.SpeedMultiplier ?? 1));
+                    int maxBuffer = Math.Max(BASE_TICKS_PER_PACKET * 2, expected * 2);
+                    if (TicksPerPacket != expected)
                     {
-                        bool shrank = packetTicks < TicksPerPacket;
-                        TicksPerPacket = packetTicks;
+                        TicksPerPacket = expected;
                         TicksSinceCloseCall = 0;
-                        int targetBuffer = Math.Max(BASE_TICKS_PER_PACKET * 2, TicksPerPacket * 2);
-                        BufferSize = shrank ? Math.Min(BufferSize, targetBuffer) : Math.Max(BufferSize, targetBuffer);
                     }
+                    if (BufferSize < expected) BufferSize = expected;
+                    else if (BufferSize > maxBuffer) BufferSize = maxBuffer;
                 }
                 else if (tick.Ticks.Count > TicksPerPacket)
                 {
