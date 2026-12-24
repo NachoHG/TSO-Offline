@@ -59,6 +59,7 @@ namespace FSO.SimAntics.NetPlay.Drivers
         public BanList SandboxBans;
         public bool SelfResync;
         public bool Transitioning;
+        public bool BatchBroadcast = false;
 
         private volatile int _syncGeneration;
 
@@ -375,10 +376,11 @@ namespace FSO.SimAntics.NetPlay.Drivers
                 }
             }
 
+            bool isPaused = vm.SpeedMultiplier <= 0;
             var tick = new VMNetTick();
             tick.Commands = new List<VMNetCommand>(cmdQueue);
-            tick.TickID = TickID;
-            if (vm.SpeedMultiplier > 0) tick.TickID = TickID++;
+            tick.ImmediateMode = isPaused;
+            tick.TickID = isPaused ? (TickID > 0 ? TickID - 1 : 0) : TickID++;
             tick.RandomSeed = vm.Context.RandomSeed;
             cmdQueue.Clear();
             InternalTick(vm, tick);
@@ -399,34 +401,51 @@ namespace FSO.SimAntics.NetPlay.Drivers
                 vm.EODHost.SelfResync();
             }
 
+            if (TickBuffer.Count > 0 && TickBuffer[0].ImmediateMode != tick.ImmediateMode)
+            {
+                FlushBroadcast(vm);
+            }
             TickBuffer.Add(tick);
 
-            if (!Transitioning && (FastTick || TickBuffer.Count >= TicksPerPacket))
+            if (!BatchBroadcast && !Transitioning && (FastTick || TickBuffer.Count >= TicksPerPacket))
             {
-                BroadcastClients.Clear();
-                lock (Clients)
-                    BroadcastClients.UnionWith(Clients.Values);
-
-                lock (ClientsToSync)
-                {
-                    BroadcastClients.ExceptWith(NewClients);
-
-                    SendTickBuffer();
-                    SendState(vm);
-
-                    if (ClientsToSync.Count == 0)
-                    {
-                        FastTick = false;
-                    }
-                }
+                FlushBroadcast(vm);
             }
 
             return true;
         }
 
+        public void FlushBroadcast(VM vm)
+        {
+            if (Transitioning || (TickBuffer.Count == 0 && ClientsToSync.Count == 0 && ResyncClients.Count == 0)) return;
+
+            BroadcastClients.Clear();
+            lock (Clients)
+                BroadcastClients.UnionWith(Clients.Values);
+
+            lock (ClientsToSync)
+            {
+                BroadcastClients.ExceptWith(NewClients);
+
+                SendTickBuffer();
+                SendState(vm);
+
+                if (ClientsToSync.Count == 0)
+                {
+                    FastTick = false;
+                }
+            }
+        }
+
         private void SendTickBuffer()
         {
-            var ticks = new VMNetTickList { Ticks = TickBuffer };
+            if (TickBuffer.Count == 0) return;
+
+            var ticks = new VMNetTickList
+            {
+                ImmediateMode = TickBuffer[0].ImmediateMode,
+                Ticks = TickBuffer
+            };
             byte[] data;
             using (var stream = new MemoryStream())
             {
@@ -525,11 +544,18 @@ namespace FSO.SimAntics.NetPlay.Drivers
                         ClientsToDC.Add(client.Value);
                         continue;
                     }
-                    if (++client.Value.InactivityTicks >= INACTIVITY_TICKS_WARN)
+                    if (!vm.SoloOfflineTimeoutsDisabled)
                     {
-                        if (client.Value.InactivityTicks >= INACTIVITY_TICKS_KICK) ClientsToDC.Add(client.Value);
-                        else if (client.Value.InactivityTicks == INACTIVITY_TICKS_WARN) SendDirectCommand(client.Value,
-                            new VMNetTimeoutNotifyCmd() { TimeRemaining = (INACTIVITY_TICKS_KICK - INACTIVITY_TICKS_WARN) / 30 });
+                        if (++client.Value.InactivityTicks >= INACTIVITY_TICKS_WARN)
+                        {
+                            if (client.Value.InactivityTicks >= INACTIVITY_TICKS_KICK) ClientsToDC.Add(client.Value);
+                            else if (client.Value.InactivityTicks == INACTIVITY_TICKS_WARN) SendDirectCommand(client.Value,
+                                new VMNetTimeoutNotifyCmd() { TimeRemaining = (INACTIVITY_TICKS_KICK - INACTIVITY_TICKS_WARN) / 30 });
+                        }
+                    }
+                    else
+                    {
+                        client.Value.InactivityTicks = 0;
                     }
                     var packets = client.Value.GetMessages();
                     while (packets.Count > 0)

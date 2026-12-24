@@ -6,6 +6,18 @@ namespace FSO.Server.Embedded
     {
         public static ServerConfiguration Build(ArchiveConfiguration config)
         {
+            config.SoloOffline ??= new SoloOfflineConfig();
+            if (config.Flags.HasFlag(ArchiveConfigFlags.Offline) &&
+                !config.Flags.HasFlag(ArchiveConfigFlags.DedicatedServer) &&
+                config.SoloOffline.Enabled)
+            {
+                config.Flags |= ArchiveConfigFlags.SoloOffline;
+            }
+            else
+            {
+                config.Flags &= ~ArchiveConfigFlags.SoloOffline;
+            }
+
             // TODO: server directory (build nfs and db string from this), server public host/ports
 
             string publicHost = "0.0.0.0"; // city connection is up to the user, lot connection automatically uses city
@@ -159,7 +171,7 @@ namespace FSO.Server.Embedded
                             Public_Host = $"{publicHost}:{lotPort}",
                             Max_Lots = 100,
                             Use_SSL = false,
-                            Tick_Rate_Divider = config.Flags.HasFlag(ArchiveConfigFlags.ReducedTickRate) ? 4 : 1,
+                            Tick_Rate_Divider = (config.Flags.HasFlag(ArchiveConfigFlags.ReducedTickRate) && !config.IsSoloOffline) ? 4 : 1,
                             Hollow_Sync_Frequency = 5000, // 5 seconds
                             Cities = new Servers.Lot.LotServerConfigurationCity[]
                             {

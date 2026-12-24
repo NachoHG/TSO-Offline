@@ -97,6 +97,7 @@ namespace FSO.Client.UI.Panels
         /// </summary>
         public UILabel TimeText { get; set; }
         public UILabel MoneyText { get; set; }
+        private UILabel SpeedLabel;
 
         private UIContainer Panel;
         public int CurrentPanel;
@@ -142,6 +143,18 @@ namespace FSO.Client.UI.Panels
             MoneyText.Caption = "§0";
             MoneyText.CaptionStyle = TimeText.CaptionStyle.Clone();
             MoneyText.CaptionStyle.Shadow = true;
+
+            SpeedLabel = new UILabel();
+            SpeedLabel.X = TimeText.X;
+            SpeedLabel.Y = TimeText.Y + 14;
+            SpeedLabel.Size = new Vector2(TimeText.Size.X, 13);
+            SpeedLabel.Alignment = TextAlignment.Center | TextAlignment.Middle;
+            SpeedLabel.CaptionStyle = TimeText.CaptionStyle.Clone();
+            SpeedLabel.CaptionStyle.Size = 7;
+            SpeedLabel.CaptionStyle.Shadow = true;
+            SpeedLabel.Caption = "";
+            SpeedLabel.Visible = false;
+            Add(SpeedLabel);
 
             CurrentPanel = -1;
 
@@ -438,6 +451,38 @@ namespace FSO.Client.UI.Panels
 
             TimeText.Caption = hour.ToString() + ":" + ZeroPad(min.ToString(), 2) + " " + suffix;
             MoneyText.Caption = "$" + Game.VisualBudget.ToString("##,#0");
+
+            if (Game is CoreGameScreen coreGame && coreGame.CanControlSpeed && Background.Visible)
+            {
+                SpeedLabel.Visible = true;
+                switch (Game.vm.SpeedMultiplier)
+                {
+                    case <= 0:
+                        SpeedLabel.Caption = "PAUSA";
+                        SpeedLabel.CaptionStyle.Color = new Color(255, 130, 90);
+                        break;
+                    case 1:
+                        SpeedLabel.Caption = "1x";
+                        SpeedLabel.CaptionStyle.Color = TimeText.CaptionStyle.Color;
+                        break;
+                    case 3:
+                        SpeedLabel.Caption = "2x";
+                        SpeedLabel.CaptionStyle.Color = new Color(140, 230, 255);
+                        break;
+                    case 10:
+                        SpeedLabel.Caption = "3x";
+                        SpeedLabel.CaptionStyle.Color = new Color(130, 255, 150);
+                        break;
+                    default:
+                        SpeedLabel.Caption = $"{Game.vm.SpeedMultiplier}x";
+                        SpeedLabel.CaptionStyle.Color = Color.White;
+                        break;
+                }
+            }
+            else if (SpeedLabel != null)
+            {
+                SpeedLabel.Visible = false;
+            }
 
             AdvanceFlashing(InboxFlashing, ref InboxFlashTime, PhoneButton);
             AdvanceFlashing(UserListFlashing, ref UserListFlashTime, BudgetButton);
@@ -791,6 +836,10 @@ namespace FSO.Client.UI.Panels
             {
                 Remove(SelWallsPanel);
                 SelWallsPanel = null;
+            }
+            if (isCityMode && SpeedLabel != null)
+            {
+                SpeedLabel.Visible = false;
             }
         }
 

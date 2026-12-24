@@ -92,6 +92,84 @@ namespace FSO.Client.UI.Screens
             }
         }
 
+        public bool CanControlSpeed
+        {
+            get
+            {
+                if (!InLot || vm == null || !vm.Ready) return false;
+                var controller = FindController<CoreGameScreenController>();
+                if (controller == null || controller.Mode != Regulators.CityConnectionMode.ARCHIVE) return false;
+                if (!controller.ArchiveConfig.HasFlag(Common.ArchiveConfigFlags.SoloOffline)) return false;
+                if (vm.TSOState == null || !vm.TSOState.Flags.HasFlag(SimAntics.Model.TSOPlatform.VMTSOLotStateFlags.SoloOffline)) return false;
+                if (vm.Context?.ObjectQueries?.AvatarsByPersist != null && vm.Context.ObjectQueries.AvatarsByPersist.Count > 1) return false;
+                return true;
+            }
+        }
+
+        public void ChangeSpeedTo(int speed)
+        {
+            // 0 = pause (0x), 1 = 1x, 2 = 2x (3x ticks), 3 = 3x (10x ticks)
+            if (!CanControlSpeed) return;
+
+            int targetMul = speed switch
+            {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                3 => 10,
+                _ => -1
+            };
+            if (targetMul == -1 || vm.SpeedMultiplier == targetMul) return;
+
+            string sfx = null;
+            switch (vm.SpeedMultiplier)
+            {
+                case 0:
+                    sfx = speed switch
+                    {
+                        1 => UISounds.SpeedPTo1,
+                        2 => UISounds.SpeedPTo2,
+                        3 => UISounds.SpeedPTo3,
+                        _ => null
+                    };
+                    break;
+                case 1:
+                    sfx = speed switch
+                    {
+                        0 => UISounds.Speed1ToP,
+                        2 => UISounds.Speed1To2,
+                        3 => UISounds.Speed1To3,
+                        _ => null
+                    };
+                    break;
+                case 3:
+                    sfx = speed switch
+                    {
+                        0 => UISounds.Speed2ToP,
+                        1 => UISounds.Speed2To1,
+                        3 => UISounds.Speed2To3,
+                        _ => null
+                    };
+                    break;
+                case 10:
+                    sfx = speed switch
+                    {
+                        0 => UISounds.Speed3ToP,
+                        1 => UISounds.Speed3To1,
+                        2 => UISounds.Speed3To2,
+                        _ => null
+                    };
+                    break;
+            }
+
+            if (sfx == null || HITVM.Get().PlaySoundEvent(sfx) == null)
+            {
+                HITVM.Get().PlaySoundEvent(UISounds.Click);
+            }
+
+            vm.SendCommand(new VMNetSetSpeedCmd { SpeedMultiplier = targetMul });
+        }
+
         private int m_ZoomLevel;
         public int ZoomLevel
         {
@@ -579,6 +657,20 @@ namespace FSO.Client.UI.Screens
                 }
 
                 DiscordRpcEngine.Secret = null;
+            }
+
+            var focus = state.InputManager.GetFocus();
+            bool noTextFocus = focus == null || focus is UIButton;
+            if (CanControlSpeed && state.WindowFocused && noTextFocus && !state.CtrlDown && !state.AltDown)
+            {
+                if (state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.D1) || (state.KeyboardState.NumLock && state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.NumPad1)))
+                    ChangeSpeedTo(1);
+                else if (state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.D2) || (state.KeyboardState.NumLock && state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.NumPad2)))
+                    ChangeSpeedTo(2);
+                else if (state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.D3) || (state.KeyboardState.NumLock && state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.NumPad3)))
+                    ChangeSpeedTo(3);
+                else if (state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.P) || state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.D0) || (state.KeyboardState.NumLock && state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.NumPad0)))
+                    ChangeSpeedTo(0);
             }
 
             if (state.NewKeys.Contains(Microsoft.Xna.Framework.Input.Keys.F12) && GraphicsModeControl.Mode != GlobalGraphicsMode.Full2D)

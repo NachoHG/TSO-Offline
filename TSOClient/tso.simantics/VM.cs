@@ -257,6 +257,8 @@ namespace FSO.SimAntics
         private int GameTickNum = 0;
         public int SpeedMultiplier = 1;
         public int LastSpeedMultiplier;
+        public bool AllowSpeedControl = false;
+        public bool SoloOfflineTimeoutsDisabled = false;
         private int LastFrameSpeed = 1;
         private float Fraction;
         public VMEntity GlobalBlockingDialog;
@@ -307,17 +309,18 @@ namespace FSO.SimAntics
                 LastFrameSpeed = SpeedMultiplier;
             }
 
-            var mul = Math.Max(SpeedMultiplier, 1);
+            var startSpeed = SpeedMultiplier;
+            var mul = Math.Max(startSpeed, 1);
             var oldFrame = (GameTickNum * 30 * mul) / GameTickRate;
             GameTickNum++;
             var newFrame = (GameTickNum * 30 * mul) / GameTickRate;
             for (int i = 0; i < newFrame - oldFrame; i++)
             {
                 Tick();
-                if (SpeedMultiplier <= 0) break;
+                if (SpeedMultiplier <= 0 || SpeedMultiplier != startSpeed) break;
             }
 
-            Fraction = ((GameTickNum * 30 * SpeedMultiplier) - (newFrame * GameTickRate)) / (float)GameTickRate;
+            Fraction = ((GameTickNum * 30 * Math.Max(SpeedMultiplier, 0)) - (newFrame * GameTickRate)) / (float)GameTickRate;
             if (GameTickNum >= GameTickRate) GameTickNum = 0;
         }
 

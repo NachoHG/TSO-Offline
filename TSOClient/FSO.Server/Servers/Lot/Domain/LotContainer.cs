@@ -108,7 +108,24 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private bool AllowGuestOpening => Config.AllOpenable || ArchiveFreeRoam;
         private bool ArchiveFreeRoam => Config.Archive?.Flags.HasFlag(FSO.Common.ArchiveConfigFlags.AllOpenable) ?? false;
+        private bool IsSoloOffline => Config.Archive?.IsSoloOffline ?? false;
+        private bool SoloSpeedControlsEnabled => IsSoloOffline && (Config.Archive?.SoloOffline?.EnableSpeedControls ?? true);
+        private bool SoloTimeoutsDisabled => IsSoloOffline && (Config.Archive?.SoloOffline?.DisableMultiplayerTimeouts ?? true);
         private bool IsSpectatorMode;
+
+        private void UpdateSoloOfflineState()
+        {
+            var lot = Lot;
+            if (lot == null) return;
+            bool canControlSpeed = SoloSpeedControlsEnabled && ClientCount <= 1;
+            lot.AllowSpeedControl = canControlSpeed;
+            lot.SoloOfflineTimeoutsDisabled = SoloTimeoutsDisabled && ClientCount <= 1;
+
+            if (!canControlSpeed && lot.SpeedMultiplier != 1)
+            {
+                lot.ForwardCommand(new VMNetSetSpeedCmd { SpeedMultiplier = 1 });
+            }
+        }
 
         public bool AllowSurroundMessages => ArchiveFreeRoam; // Archive free roam ignores permissions limits, so no need to worry about broadcasting chat messages.
         private uint VisualLocation => LotPersist.fake_location == 0 ? LotPersist.location : LotPersist.fake_location;
@@ -925,7 +942,8 @@ namespace FSO.Server.Servers.Lot.Domain
             Lot.TSOState.PropertyCategory = (byte)LotPersist.category;
             Lot.TSOState.Flags =
                 (LotPersist.ArchiveFlags != 0 ? VMTSOLotStateFlags.Archived : 0) | 
-                (AllowGuestOpening && !JobLot && LotPersist.fake_location == 0 ? VMTSOLotStateFlags.AllowFreeRoam : 0);
+                (AllowGuestOpening && !JobLot && LotPersist.fake_location == 0 ? VMTSOLotStateFlags.AllowFreeRoam : 0) |
+                (IsSoloOffline ? VMTSOLotStateFlags.SoloOffline : 0);
 
             var isCommunity = LotPersist.category == LotCategory.community;
 
@@ -998,6 +1016,8 @@ namespace FSO.Server.Servers.Lot.Domain
             Lot.Tick();
 
             Lot.Context.UpdateTSOBuildableArea();
+
+            UpdateSoloOfflineState();
 
             var entClone = new List<VMEntity>(Lot.Entities);
             foreach (var ent in entClone)
@@ -1265,34 +1285,96 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 LotSaveTicker = LOT_SAVE_PERIOD;
                 AvatarSaveTicker = AVATAR_SAVE_PERIOD;
+
+                const long LOT_SAVE_PERIOD_MS = 10 * 60 * 1000;
+                const long AVATAR_SAVE_PERIOD_MS = 60 * 1000;
+                const long KEEP_ALIVE_PERIOD_MS = 3 * 1000;
+                long nextLotSaveMs = LOT_SAVE_PERIOD_MS;
+                long nextAvatarSaveMs = AVATAR_SAVE_PERIOD_MS;
+                long nextKeepAliveMs = KEEP_ALIVE_PERIOD_MS;
+
                 while (true)
                 {
+                    bool soloOffline = IsSoloOffline;
                     bool noRemainingUsers = ClientCount == 0;
                     lastTick++;
+
+                    if (soloOffline) UpdateSoloOfflineState();
+
                     //sometimes avatars can be killed immediately after their kill timer starts (this frame will run the leave lot interaction)
                     //this works around that possibility. 
-                    var preTickAvatars = Lot.Context.ObjectQueries.AvatarsByPersist.Values.ToList();
+                    List<VMAvatar> preTickAvatars;
+                    if (!soloOffline)
+                    {
+                        preTickAvatars = Lot.Context.ObjectQueries.AvatarsByPersist.Values.ToList();
+                        try
+                        {
+                            Lot.Tick();
+                        }
+                        catch (Exception e)
+                        {
+                            //something bad happened. not entirely sure how we should deal with this yet
+                            LOG.Error("VM ERROR: " + e.Message + e.StackTrace);
+                            Host.Shutdown();
+                            DereferenceLot();
+                            return;
+                        }
+
+                        if (Lot.Aborting)
+                        {
+                            DereferenceLot();
+                            return; //background thread has already released all our avatars and our claim. exit immediately.
+                        }
+                    }
+                    else
+                    {
+                        preTickAvatars = Lot.Context.ObjectQueries.AvatarsByPersist.Values.ToList();
+                        int targetSpeed = Lot.AllowSpeedControl ? Lot.SpeedMultiplier : 1;
+                        int ticksToRun = targetSpeed <= 0 ? 1 : Math.Min(targetSpeed, 10);
+                        long sliceStartMs = timeKeeper.ElapsedMilliseconds;
+                        VMDriver.BatchBroadcast = true;
+                        try
+                        {
+                            for (int t = 0; t < ticksToRun; t++)
+                            {
+                                preTickAvatars = Lot.Context.ObjectQueries.AvatarsByPersist.Values.ToList();
+                                try
+                                {
+                                    Lot.Tick();
+                                }
+                                catch (Exception e)
+                                {
+                                    LOG.Error("VM ERROR: " + e.Message + e.StackTrace);
+                                    Host.Shutdown();
+                                    DereferenceLot();
+                                    return;
+                                }
+
+                                if (Lot.Aborting)
+                                {
+                                    DereferenceLot();
+                                    return; //background thread has already released all our avatars and our claim. exit immediately.
+                                }
+
+                                var killedThisTick = preTickAvatars.Where(x => x.KillTimeout == 1);
+                                if (killedThisTick.Any())
+                                {
+                                    SaveAvatars(killedThisTick, true);
+                                }
+
+                                if (Lot.SpeedMultiplier != targetSpeed) break;
+                                if (t + 1 < ticksToRun && (timeKeeper.ElapsedMilliseconds - sliceStartMs) >= 25) break;
+                            }
+                        }
+                        finally
+                        {
+                            VMDriver.BatchBroadcast = false;
+                            if (Lot != null && !Lot.Aborting) VMDriver.FlushBroadcast(Lot);
+                        }
+                    }
+
                     var noRoomies = !IsSpectatorMode
                         && !preTickAvatars.Any(x => x.KillTimeout == -1 && x.AvatarState.Permissions > VMTSOAvatarPermissions.Visitor);
-
-                    try
-                    {
-                        Lot.Tick();
-                    }
-                    catch (Exception e)
-                    {
-                        //something bad happened. not entirely sure how we should deal with this yet
-                        LOG.Error("VM ERROR: " + e.Message +  e.StackTrace);
-                        Host.Shutdown();
-                        DereferenceLot();
-                        return;
-                    }
-
-                    if (Lot.Aborting)
-                    {
-                        DereferenceLot();
-                        return; //background thread has already released all our avatars and our claim. exit immediately.
-                    }
 
                     if (noRoomies && !noRemainingUsers && !ArchiveFreeRoam)
                     {
@@ -1350,7 +1432,18 @@ namespace FSO.Server.Servers.Lot.Domain
                     else if (!noRoomies && TimeToShutdown != -1)
                         TimeToShutdown = -1;
 
-                    if (--LotSaveTicker <= 0)
+                    long nowMs = timeKeeper.ElapsedMilliseconds;
+                    if (soloOffline)
+                    {
+                        if (nowMs >= nextLotSaveMs)
+                        {
+                            SaveRing();
+                            nextLotSaveMs = nowMs + LOT_SAVE_PERIOD_MS;
+
+                            Host.UpdateActiveVisitRecords();
+                        }
+                    }
+                    else if (--LotSaveTicker <= 0)
                     {
                         SaveRing();
                         LotSaveTicker = LOT_SAVE_PERIOD;
@@ -1367,14 +1460,25 @@ namespace FSO.Server.Servers.Lot.Domain
 
                     TryHollowSync();
 
-                    var beingKilled = preTickAvatars.Where(x => x.KillTimeout == 1);
-                    if (beingKilled.Any())
+                    if (!soloOffline)
                     {
-                        //avatars that are being killed could die before their user disconnects. It's important to save them immediately.
-                        SaveAvatars(beingKilled, true);
+                        var beingKilled = preTickAvatars.Where(x => x.KillTimeout == 1);
+                        if (beingKilled.Any())
+                        {
+                            //avatars that are being killed could die before their user disconnects. It's important to save them immediately.
+                            SaveAvatars(beingKilled, true);
+                        }
                     }
 
-                    if (--AvatarSaveTicker <= 0)
+                    if (soloOffline)
+                    {
+                        if (nowMs >= nextAvatarSaveMs)
+                        {
+                            SaveAvatars(Lot.Context.ObjectQueries.Avatars.Cast<VMAvatar>(), false);
+                            nextAvatarSaveMs = nowMs + AVATAR_SAVE_PERIOD_MS;
+                        }
+                    }
+                    else if (--AvatarSaveTicker <= 0)
                     {
                         //save all avatars
                         SaveAvatars(Lot.Context.ObjectQueries.Avatars.Cast<VMAvatar>(), false);
@@ -1413,7 +1517,15 @@ namespace FSO.Server.Servers.Lot.Domain
                         while (lotActions.Count > 0) lotActions.Dequeue()();
                     }
 
-                    if (--KeepAliveTicker <= 0)
+                    if (soloOffline)
+                    {
+                        if (nowMs >= nextKeepAliveMs)
+                        {
+                            Host.InBackground(null);
+                            nextKeepAliveMs = nowMs + KEEP_ALIVE_PERIOD_MS;
+                        }
+                    }
+                    else if (--KeepAliveTicker <= 0)
                     {
                         Host.InBackground(null);
                         KeepAliveTicker = KEEP_ALIVE_PERIOD;
@@ -1439,7 +1551,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
                             if (skippedTimeMs > TIME_DILATION_SKIP_THRESHOLD_MS)
                             {
-                                ResyncTime();
+                                if (!soloOffline) ResyncTime();
                                 skippedTimeMs = 0;
                             }
                         }
@@ -1873,6 +1985,7 @@ namespace FSO.Server.Servers.Lot.Domain
             using (var da = DAFactory.Get())
             {
                 ClientCount++;
+                UpdateSoloOfflineState();
                 var avatar = da.Avatars.Get(session.AvatarId);
                 var rels = da.Relationships.GetOutgoing(session.AvatarId);
                 var jobinfo = da.Avatars.GetJobLevels(session.AvatarId);
@@ -2382,6 +2495,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
             VMDriver.DisconnectClient(session.AvatarId);
             ClientCount--;
+            UpdateSoloOfflineState();
         }
 
         public void AvatarRefresh(IVoltronSession session)

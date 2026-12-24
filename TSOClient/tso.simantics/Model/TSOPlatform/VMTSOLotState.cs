@@ -14,7 +14,8 @@ namespace FSO.SimAntics.Model.TSOPlatform
         AllowFreeRoam = 2,
         DebugAdmin = 4,
         DebugMod = 8,
-        DebugAll = 16
+        DebugAll = 16,
+        SoloOffline = 32
     }
 
     public class VMTSOLotState : VMAbstractLotState

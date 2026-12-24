@@ -406,7 +406,7 @@ namespace FSO.Client.UI.Panels
                 ResponseText = house.ToString()
             });
             Parent.Remove(TS1NeighSelector);
-            if (vm.SpeedMultiplier == 0) vm.SpeedMultiplier = 1;
+            if (vm.TS1 && vm.SpeedMultiplier == 0) vm.SpeedMultiplier = 1;
             TS1NeighSelector = null;
         }
 
@@ -424,7 +424,7 @@ namespace FSO.Client.UI.Panels
                 ResponseCode = code,
                 ResponseText = (BlockingDialog.ResponseText == null) ? "" : BlockingDialog.ResponseText
             });
-            if (vm.SpeedMultiplier == 0) vm.SpeedMultiplier = 1;
+            if (vm.TS1 && vm.SpeedMultiplier == 0) vm.SpeedMultiplier = 1;
             BlockingDialog = null;
         }
 

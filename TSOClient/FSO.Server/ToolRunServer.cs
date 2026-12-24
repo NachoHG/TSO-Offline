@@ -292,7 +292,7 @@ namespace FSO.Server
             {
                 LOG.Info("=== RUNNING IN ARCHIVE MODE! Only archive authentication will work! ===");
 
-                Config.Archive.Flags &= ~FSO.Common.ArchiveConfigFlags.Offline;
+                Config.Archive.Flags &= ~(FSO.Common.ArchiveConfigFlags.Offline | FSO.Common.ArchiveConfigFlags.SoloOffline);
                 Config.Archive.Flags |= FSO.Common.ArchiveConfigFlags.DedicatedServer;
             }
 

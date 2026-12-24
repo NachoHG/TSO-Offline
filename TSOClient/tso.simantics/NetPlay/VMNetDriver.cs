@@ -11,6 +11,8 @@ namespace FSO.SimAntics.NetPlay
         public IVMTSOGlobalLink GlobalLink;
         public abstract void SendCommand(VMNetCommandBodyAbstract cmd);
         public abstract void SendDirectCommand(uint pid, VMNetCommandBodyAbstract cmd);
+        public virtual void OnSpeedChanged(int newSpeed) { }
+
         public abstract bool Tick(VM vm);
         public abstract string GetUserIP(uint uid);
         public VMCloseNetReason CloseReason;
@@ -85,6 +87,18 @@ namespace FSO.SimAntics.NetPlay
                     AsyncBreak = true;
                     return;
                 }
+            }
+
+            if (tick.ImmediateMode)
+            {
+                // Paused / command-only tick: commands already executed above.
+                // Keep architecture and lighting responsive during Build/Buy while paused.
+                if (vm.Context.Ready)
+                {
+                    vm.Context.Architecture.Tick();
+                    vm.Context.ProcessLightingChanges();
+                }
+                return;
             }
 
             if (tick.TickID < LastTick + 1) System.Console.WriteLine("Tick wrong (duplicate/early)! Got " + tick.TickID + ", Missed " + ((int)tick.TickID - (LastTick + 1)));

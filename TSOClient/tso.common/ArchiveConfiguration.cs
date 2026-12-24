@@ -24,10 +24,11 @@ namespace FSO.Common
         DebugFeaturesAllUsers = 1 << 14,
 
         DedicatedServer = 1 << 16,
+        SoloOffline = 1 << 17,
 
         Default = UPnP | AllOpenable | AllowLotCreation | AllowSimCreation,
 
-        QuickStartDesirable = Offline | AllowLotCreation | AllowSimCreation | AllOpenable,
+        QuickStartDesirable = Offline | SoloOffline | AllowLotCreation | AllowSimCreation | AllOpenable,
         QuickStartUndesirable = UPnP | ReducedTickRate | Verification,
     }
 
@@ -54,6 +55,16 @@ namespace FSO.Common
 
         [JsonProperty("initialFunds")]
         public int InitialFunds { get; set; } = 20000;
+
+        [JsonProperty("soloOffline")]
+        public SoloOfflineConfig SoloOffline { get; set; } = new SoloOfflineConfig();
+
+        [JsonIgnore]
+        public bool IsSoloOffline =>
+            Flags.HasFlag(ArchiveConfigFlags.Offline) &&
+            !Flags.HasFlag(ArchiveConfigFlags.DedicatedServer) &&
+            Flags.HasFlag(ArchiveConfigFlags.SoloOffline) &&
+            (SoloOffline?.Enabled ?? true);
 
         // Runtime
         public IDisposable[] Disposables;
@@ -197,6 +208,9 @@ namespace FSO.Common
         [JsonProperty("joinHistory")]
         public List<ClientArchiveHistoryItem> JoinHistory = [];
 
+        [JsonProperty("soloOffline")]
+        public SoloOfflineConfig SoloOffline { get; set; } = new SoloOfflineConfig();
+
         public EventConfig? Events;
 
         public ArchiveConfiguration ToHostConfig()
@@ -209,6 +223,7 @@ namespace FSO.Common
                 CityPort = CityPort,
                 LotPort = LotPort,
                 GameScale = GameScale,
+                SoloOffline = (SoloOffline ?? new SoloOfflineConfig()).Clone(),
 
                 ServerKey = ServerPrivateKey,
                 ServerPublicKey = ServerPublicKey,
@@ -221,6 +236,7 @@ namespace FSO.Common
             CityPort = config.CityPort;
             LotPort = config.LotPort;
             GameScale = config.GameScale;
+            SoloOffline = (config.SoloOffline ?? new SoloOfflineConfig()).Clone();
         }
 
         private void GenerateServerRsaKeys()

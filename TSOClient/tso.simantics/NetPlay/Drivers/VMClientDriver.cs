@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using FSO.SimAntics.Model.TSOPlatform;
 using FSO.SimAntics.NetPlay.Model;
 using System.Diagnostics;
 
@@ -29,6 +30,18 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
         private VM VMHook; //should probably always backreference the VM anyways, but just used by disconnect
         //todo: clean up everything in all of these classes.
+
+        private bool IsSoloOffline => VMHook?.TSOState?.Flags.HasFlag(VMTSOLotStateFlags.SoloOffline) == true;
+
+        public override void OnSpeedChanged(int newSpeed)
+        {
+            if (!IsSoloOffline) return;
+            int expected = Math.Max(BASE_TICKS_PER_PACKET, Math.Max(1, newSpeed));
+            TicksPerPacket = expected;
+            BufferSize = Math.Max(BASE_TICKS_PER_PACKET * 2, expected * 2);
+            ReplenishBuffer = false;
+            TicksSinceCloseCall = 0;
+        }
 
         /// <summary>
         /// Fired when the VM client wishes to send an event to the server.
@@ -96,9 +109,14 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
             // === BUFFER SIZE MANAGEMENT (reduces stutter) ===
 
-            if (TickBuffer.Count > BufferSize * 3)
+            bool soloOffline = IsSoloOffline;
+            int effectiveBuffer = soloOffline
+                ? Math.Max(BufferSize, Math.Max(1, vm.SpeedMultiplier) * 2)
+                : BufferSize;
+
+            if (TickBuffer.Count > effectiveBuffer * 3)
                 tickSpeed = 2000;
-            else if (TickBuffer.Count > BufferSize * 2)
+            else if (TickBuffer.Count > effectiveBuffer * 2)
                 tickSpeed = 2;
             else tickSpeed = 1;
 
@@ -106,13 +124,13 @@ namespace FSO.SimAntics.NetPlay.Drivers
             if (TickBuffer.Count == 0)
             {
                 tickSpeed = 0;
-                if (!ReplenishBuffer && ExecutedAnything)
+                if (!ReplenishBuffer && ExecutedAnything && (!soloOffline || vm.SpeedMultiplier == 1))
                 {
                     BufferSize++;
                     ReplenishBuffer = true;
                 }
                 
-                if (TicksSinceLastCommand > 45)
+                if (TicksSinceLastCommand > 45 && (!soloOffline || vm.SpeedMultiplier > 0))
                 {
                     SendCommand(new Model.Commands.VMNetPingCmd());
                     TicksSinceLastCommand = -30*30;
@@ -126,7 +144,8 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
             if (ReplenishBuffer)
             {
-                if (TickBuffer.Count >= BufferSize) ReplenishBuffer = false;
+                if (soloOffline && vm.SpeedMultiplier != 1) ReplenishBuffer = false;
+                else if (TickBuffer.Count >= BufferSize) ReplenishBuffer = false;
                 else if (DriverTickPhase % 2 == 0) tickSpeed = 0; //run at half speed til buffer replenished
             }
             else if (TicksSinceCloseCall++ > BUFFER_STABLE_TICKS)
@@ -242,7 +261,19 @@ namespace FSO.SimAntics.NetPlay.Drivers
                     return;
                 }
 
-                if (tick.Ticks.Count > TicksPerPacket)
+                if (IsSoloOffline && !runningCatchup && tick.Ticks.Count > 0)
+                {
+                    int packetTicks = Math.Max(BASE_TICKS_PER_PACKET, tick.Ticks.Count);
+                    if (packetTicks != TicksPerPacket)
+                    {
+                        bool shrank = packetTicks < TicksPerPacket;
+                        TicksPerPacket = packetTicks;
+                        TicksSinceCloseCall = 0;
+                        int targetBuffer = Math.Max(BASE_TICKS_PER_PACKET * 2, TicksPerPacket * 2);
+                        BufferSize = shrank ? Math.Min(BufferSize, targetBuffer) : Math.Max(BufferSize, targetBuffer);
+                    }
+                }
+                else if (tick.Ticks.Count > TicksPerPacket)
                 {
                     TicksPerPacket = tick.Ticks.Count;
 
