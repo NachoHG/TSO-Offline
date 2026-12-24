@@ -46,6 +46,7 @@ namespace FSO.Server.Framework.Aries
         public bool TimeoutIfNoAuth;
 
         protected virtual RequestClientSessionArchive ArchiveHandshake(IoSession session) => null;
+        protected virtual bool UseTcpNoDelay => false;
 
         public AbstractAriesServer(AbstractAriesServerConfig config, IKernel kernel)
         {
@@ -98,7 +99,9 @@ namespace FSO.Server.Framework.Aries
                 db.Hosts.CreateHost(CreateHost());
             }
 
-            Acceptor = new AsyncSocketAcceptor();
+            var socketAcceptor = new AsyncSocketAcceptor();
+            if (UseTcpNoDelay) socketAcceptor.SessionConfig.NoDelay = true;
+            Acceptor = socketAcceptor;
 
             try {
                 // "old mode" attempts to open an SSL acceptor on xx100 and plain on xx101
@@ -133,7 +136,9 @@ namespace FSO.Server.Framework.Aries
                 if (oldMode || !Config.Use_SSL.Value)
                 {
                     //Bind in the plain too as a workaround until we can get Mina.NET to work nice for TLS in the AriesClient
-                    PlainAcceptor = new AsyncSocketAcceptor();
+                    var plainAcceptor = new AsyncSocketAcceptor();
+                    if (UseTcpNoDelay) plainAcceptor.SessionConfig.NoDelay = true;
+                    PlainAcceptor = plainAcceptor;
                     if (Debugger != null)
                     {
                         PlainAcceptor.FilterChain.AddLast("packetLogger", new AriesProtocolLogger(Debugger.GetPacketLogger(), Kernel.Get<ISerializationContext>()));
@@ -195,6 +200,11 @@ namespace FSO.Server.Framework.Aries
         public void SessionCreated(IoSession session)
         {
             LOG.Info("[SESSION-CREATE (" + Config.Call_Sign +")]");
+
+            if (UseTcpNoDelay && session.Config is ISocketSessionConfig socketConfig)
+            {
+                socketConfig.NoDelay = true;
+            }
 
             //Setup session
             var ariesSession = new AriesSession(session);

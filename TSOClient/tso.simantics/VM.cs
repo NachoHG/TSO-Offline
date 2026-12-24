@@ -261,11 +261,14 @@ namespace FSO.SimAntics
         public bool SoloOfflineTimeoutsDisabled = false;
         private int LastFrameSpeed = 1;
         private float Fraction;
+        private readonly System.Diagnostics.Stopwatch SoloFrameTimer = new System.Diagnostics.Stopwatch();
+        private bool SoloReplenishingCushion = false;
         public VMEntity GlobalBlockingDialog;
 
         public void ResetTickAlign()
         {
             GameTickNum = GameTickRate-1;
+            SoloReplenishingCushion = false;
         }
 
         public void Update()
@@ -317,12 +320,64 @@ namespace FSO.SimAntics
             int targetTicks = newFrame - oldFrame;
             bool ranAnyTick = false;
             bool soloOffline = Driver?.SoloOfflineActive == true;
-            for (int i = 0; i < targetTicks; i++)
+            if (soloOffline && startSpeed > 1 && targetTicks > 0)
             {
-                Tick();
-                if (Driver != null && Driver.LastTickExecuted) ranAnyTick = true;
-                if (SpeedMultiplier <= 0 || SpeedMultiplier != startSpeed) break;
-                if (soloOffline && Driver != null && (!Driver.LastTickExecuted || Driver.LastTickHitBudget)) break;
+                int available = 0;
+                lock (Driver)
+                {
+                    Driver.PumpNetwork(this);
+                    available = Driver.BufferedTickCount;
+                }
+
+                int packetTicks = (startSpeed + 1) / 2;
+                int targetCushion = packetTicks * 2;
+                int highWater = packetTicks * 4;
+                int ticksToRun;
+                if (available == 0)
+                {
+                    SoloReplenishingCushion = true;
+                    // Preserve ping/disconnect bookkeeping without executing simulation ticks.
+                    Tick();
+                    if (Driver != null && Driver.LastTickExecuted) ranAnyTick = true;
+                    ticksToRun = 0;
+                }
+                else
+                {
+                    if (available < targetTicks + 1)
+                        SoloReplenishingCushion = true;
+                    else if (available >= targetTicks + targetCushion)
+                        SoloReplenishingCushion = false;
+
+                    if (SoloReplenishingCushion)
+                        ticksToRun = Math.Min(available, Math.Max(1, targetTicks - 1));
+                    else if (available > targetTicks + highWater)
+                        ticksToRun = Math.Min(available, targetTicks + 1);
+                    else
+                        ticksToRun = Math.Min(available, targetTicks);
+                }
+
+                int frameBudgetMs = Math.Max(5, (int)((1000.0 / Math.Max(30, GameTickRate)) * 0.55));
+                SoloFrameTimer.Restart();
+                for (int i = 0; i < ticksToRun; i++)
+                {
+                    Tick();
+                    if (Driver != null && Driver.LastTickExecuted) ranAnyTick = true;
+                    if (SpeedMultiplier <= 0 || SpeedMultiplier != startSpeed) break;
+                    if (Driver != null && (!Driver.LastTickExecuted || Driver.LastTickHitBudget)) break;
+                    if (i + 1 < ticksToRun && SoloFrameTimer.ElapsedMilliseconds >= frameBudgetMs) break;
+                }
+                SoloFrameTimer.Stop();
+            }
+            else
+            {
+                if (SpeedMultiplier <= 1) SoloReplenishingCushion = false;
+                for (int i = 0; i < targetTicks; i++)
+                {
+                    Tick();
+                    if (Driver != null && Driver.LastTickExecuted) ranAnyTick = true;
+                    if (SpeedMultiplier <= 0 || SpeedMultiplier != startSpeed) break;
+                    if (soloOffline && Driver != null && (!Driver.LastTickExecuted || Driver.LastTickHitBudget)) break;
+                }
             }
 
             if (soloOffline && targetTicks > 0 && !ranAnyTick && SpeedMultiplier > 0)

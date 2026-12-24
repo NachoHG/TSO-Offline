@@ -13,8 +13,26 @@ namespace FSO.SimAntics.NetPlay
         public abstract void SendDirectCommand(uint pid, VMNetCommandBodyAbstract cmd);
         public virtual void OnSpeedChanged(int newSpeed) { }
         public virtual bool SoloOfflineActive => false;
+        public virtual int BufferedTickCount => 0;
+        public virtual void PumpNetwork(VM vm) { }
         public bool LastTickExecuted { get; protected set; } = true;
         public bool LastTickHitBudget { get; protected set; } = false;
+
+        private static volatile int _soloOfflineClientBacklog = 0;
+        private static long _soloOfflineBacklogTimestamp = 0;
+
+        public static void ReportSoloOfflineClientBacklog(int bufferedTicks)
+        {
+            _soloOfflineClientBacklog = Math.Max(0, bufferedTicks);
+            System.Threading.Volatile.Write(ref _soloOfflineBacklogTimestamp, Environment.TickCount64);
+        }
+
+        public static int GetFreshSoloOfflineClientBacklog()
+        {
+            long ts = System.Threading.Volatile.Read(ref _soloOfflineBacklogTimestamp);
+            if (ts == 0 || (Environment.TickCount64 - ts) > 500) return 0;
+            return _soloOfflineClientBacklog;
+        }
 
         public abstract bool Tick(VM vm);
         public abstract string GetUserIP(uint uid);

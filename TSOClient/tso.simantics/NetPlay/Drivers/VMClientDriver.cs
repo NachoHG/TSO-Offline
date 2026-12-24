@@ -33,15 +33,32 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
         private bool IsSoloOffline => VMHook?.TSOState?.Flags.HasFlag(VMTSOLotStateFlags.SoloOffline) == true;
         public override bool SoloOfflineActive => IsSoloOffline;
+        public override int BufferedTickCount => TickBuffer.Count;
+
+        private void UpdateSoloBacklog(VM vm)
+        {
+            if (IsSoloOffline && vm != null && vm.SpeedMultiplier > 1)
+                ReportSoloOfflineClientBacklog(TickBuffer.Count);
+            else if (IsSoloOffline)
+                ReportSoloOfflineClientBacklog(0);
+        }
 
         public override void OnSpeedChanged(int newSpeed)
         {
             if (!IsSoloOffline) return;
-            int expected = Math.Max(BASE_TICKS_PER_PACKET, Math.Max(1, newSpeed));
+            int speed = Math.Max(1, newSpeed);
+            int expected = (speed > 1) ? ((speed + 1) / 2) : BASE_TICKS_PER_PACKET;
             TicksPerPacket = expected;
             BufferSize = Math.Max(BASE_TICKS_PER_PACKET * 2, expected * 2);
             ReplenishBuffer = false;
             TicksSinceCloseCall = 0;
+            if (newSpeed <= 1) ReportSoloOfflineClientBacklog(0);
+        }
+
+        public override void Shutdown()
+        {
+            ReportSoloOfflineClientBacklog(0);
+            base.Shutdown();
         }
 
         /// <summary>
@@ -62,6 +79,7 @@ namespace FSO.SimAntics.NetPlay.Drivers
             //are passed back to the clients as commands (for the primitive, at least)
 
             TickBuffer = new Queue<VMNetTick>();
+            ReportSoloOfflineClientBacklog(0);
         }
 
         public void Connected()
@@ -90,12 +108,9 @@ namespace FSO.SimAntics.NetPlay.Drivers
             if (OnClientCommand != null) OnClientCommand(data);
         }
 
-        public override bool Tick(VM vm)
+        public override void PumpNetwork(VM vm)
         {
             VMHook = vm;
-            LastTickExecuted = false;
-            LastTickHitBudget = false;
-            DriverTickPhase++;
             HandleNet(); //handle messages queued by external networking
             if (OnClientCommand != null)
             {
@@ -104,6 +119,16 @@ namespace FSO.SimAntics.NetPlay.Drivers
                     SendToServer(OutgoingCommands.Dequeue());
                 }
             }
+            UpdateSoloBacklog(vm);
+        }
+
+        public override bool Tick(VM vm)
+        {
+            VMHook = vm;
+            LastTickExecuted = false;
+            LastTickHitBudget = false;
+            DriverTickPhase++;
+            PumpNetwork(vm);
 
             var timer = new Stopwatch();
             timer.Start();
@@ -119,9 +144,9 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
             if (soloOffline && vm.SpeedMultiplier > 1)
             {
-                // Bounded catchup in SoloOffline fast speeds: avoids tickSpeed=2000 spikes
-                // and mid-play loading/catchup freezes.
-                tickSpeed = (TickBuffer.Count > effectiveBuffer * 3) ? 2 : 1;
+                // Strictly at most 1 tick per Driver.Tick call in SoloOffline fast speeds
+                // so VM.Update()'s multi-tick loop never executes 6 ticks in a single frame.
+                tickSpeed = (TickBuffer.Count > 0) ? 1 : 0;
             }
             else if (TickBuffer.Count > effectiveBuffer * 3)
                 tickSpeed = 2000;
@@ -189,6 +214,7 @@ namespace FSO.SimAntics.NetPlay.Drivers
                     if (soloOffline && vm.Ready && vm.SpeedMultiplier > 1)
                     {
                         LastTickHitBudget = true;
+                        UpdateSoloBacklog(vm);
                         return true;
                     }
                     if (TickBuffer.Count > 30 || !vm.Context.Ready)
@@ -203,6 +229,8 @@ namespace FSO.SimAntics.NetPlay.Drivers
                     return true;
                 }
             }
+
+            UpdateSoloBacklog(vm);
 
             if (!vm.Ready)
             {
@@ -279,7 +307,8 @@ namespace FSO.SimAntics.NetPlay.Drivers
 
                 if (IsSoloOffline && !runningCatchup && tick.Ticks.Count > 0)
                 {
-                    int expected = Math.Max(BASE_TICKS_PER_PACKET, Math.Max(1, VMHook?.SpeedMultiplier ?? 1));
+                    int speed = Math.Max(1, VMHook?.SpeedMultiplier ?? 1);
+                    int expected = (speed > 1) ? ((speed + 1) / 2) : BASE_TICKS_PER_PACKET;
                     int maxBuffer = Math.Max(BASE_TICKS_PER_PACKET * 2, expected * 2);
                     if (TicksPerPacket != expected)
                     {

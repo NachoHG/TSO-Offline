@@ -25,6 +25,7 @@ using FSO.SimAntics.Engine;
 using FSO.SimAntics.Marshals;
 using FSO.SimAntics.Model;
 using FSO.SimAntics.Model.TSOPlatform;
+using FSO.SimAntics.NetPlay;
 using FSO.SimAntics.NetPlay.Drivers;
 using FSO.SimAntics.NetPlay.Model;
 using FSO.SimAntics.NetPlay.Model.Commands;
@@ -39,6 +40,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -58,6 +60,29 @@ namespace FSO.Server.Servers.Lot.Domain
         private const uint TRANSITION_GUID = 0x746ED02B;
 
         private static Logger LOG = LogManager.GetCurrentClassLogger();
+
+        [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+        private static extern uint WinMMTimeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+        private static extern uint WinMMTimeEndPeriod(uint uPeriod);
+
+        private static void SleepPreciseUntil(Stopwatch timeKeeper, double targetMs)
+        {
+            double remainingMs = targetMs - timeKeeper.Elapsed.TotalMilliseconds;
+            if (remainingMs <= 0.0) return;
+
+            if (remainingMs > 2.5)
+            {
+                Thread.Sleep((int)(remainingMs - 2.0));
+            }
+
+            var spin = new SpinWait();
+            while (timeKeeper.Elapsed.TotalMilliseconds < targetMs)
+            {
+                spin.SpinOnce();
+            }
+        }
 
         private IDAFactory DAFactory;
         private LotContext Context;
@@ -1255,6 +1280,7 @@ namespace FSO.Server.Servers.Lot.Domain
         public void Run()
         {
             VM.UseWorld = false;
+            bool highResTimer = IsSoloOffline && OperatingSystem.IsWindows() && WinMMTimeBeginPeriod(1) == 0;
 
             try
             {
@@ -1333,54 +1359,87 @@ namespace FSO.Server.Servers.Lot.Domain
                         soloPreTickAvatars.AddRange(Lot.Context.ObjectQueries.AvatarsByPersist.Values);
                         int targetSpeed = Lot.AllowSpeedControl ? Lot.SpeedMultiplier : 1;
                         int ticksToRun = targetSpeed <= 0 ? 1 : Math.Min(targetSpeed, VMNetSetSpeedCmd.ULTRA_SPEED);
-                        long sliceStartMs = timeKeeper.ElapsedMilliseconds;
-                        VMDriver.BatchBroadcast = true;
-                        try
+
+                        bool RunSoloSubSlice(int count, int budgetMs, int expectedSpeed)
                         {
-                            for (int t = 0; t < ticksToRun; t++)
+                            int effectiveCount = count;
+                            if (expectedSpeed > 1)
                             {
-                                soloPreTickAvatars.Clear();
-                                soloPreTickAvatars.AddRange(Lot.Context.ObjectQueries.AvatarsByPersist.Values);
-                                try
-                                {
-                                    Lot.Tick();
-                                }
-                                catch (Exception e)
-                                {
-                                    LOG.Error("VM ERROR: " + e.Message + e.StackTrace);
-                                    Host.Shutdown();
-                                    DereferenceLot();
-                                    return;
-                                }
-
-                                if (Lot.Aborting)
-                                {
-                                    DereferenceLot();
-                                    return; //background thread has already released all our avatars and our claim. exit immediately.
-                                }
-
-                                List<VMAvatar> killedThisTick = null;
-                                for (int a = 0; a < soloPreTickAvatars.Count; a++)
-                                {
-                                    if (soloPreTickAvatars[a].KillTimeout == 1)
-                                    {
-                                        killedThisTick ??= new List<VMAvatar>();
-                                        killedThisTick.Add(soloPreTickAvatars[a]);
-                                    }
-                                }
-                                if (killedThisTick != null)
-                                {
-                                    SaveAvatars(killedThisTick, true);
-                                }
-
-                                if (Lot.SpeedMultiplier != targetSpeed) break;
-                                if (t + 1 < ticksToRun && (timeKeeper.ElapsedMilliseconds - sliceStartMs) >= 28) break;
+                                int backlog = VMNetDriver.GetFreshSoloOfflineClientBacklog();
+                                int packetTicks = (expectedSpeed + 1) / 2;
+                                int softLimit = Math.Max(6, packetTicks * 4);
+                                int hardLimit = Math.Max(10, packetTicks * 6);
+                                if (backlog >= hardLimit) effectiveCount = 1;
+                                else if (backlog >= softLimit && effectiveCount > 1) effectiveCount--;
                             }
+
+                            long subStartMs = timeKeeper.ElapsedMilliseconds;
+                            VMDriver.BatchBroadcast = true;
+                            try
+                            {
+                                for (int t = 0; t < effectiveCount; t++)
+                                {
+                                    soloPreTickAvatars.Clear();
+                                    soloPreTickAvatars.AddRange(Lot.Context.ObjectQueries.AvatarsByPersist.Values);
+                                    try
+                                    {
+                                        Lot.Tick();
+                                    }
+                                    catch (Exception e)
+                                    {
+                                        LOG.Error("VM ERROR: " + e.Message + e.StackTrace);
+                                        Host.Shutdown();
+                                        DereferenceLot();
+                                        return false;
+                                    }
+
+                                    if (Lot.Aborting)
+                                    {
+                                        DereferenceLot();
+                                        return false; //background thread has already released all our avatars and our claim. exit immediately.
+                                    }
+
+                                    List<VMAvatar> killedThisTick = null;
+                                    for (int a = 0; a < soloPreTickAvatars.Count; a++)
+                                    {
+                                        if (soloPreTickAvatars[a].KillTimeout == 1)
+                                        {
+                                            killedThisTick ??= new List<VMAvatar>();
+                                            killedThisTick.Add(soloPreTickAvatars[a]);
+                                        }
+                                    }
+                                    if (killedThisTick != null)
+                                    {
+                                        SaveAvatars(killedThisTick, true);
+                                    }
+
+                                    if (Lot.SpeedMultiplier != expectedSpeed) break;
+                                    if (t + 1 < effectiveCount && (timeKeeper.ElapsedMilliseconds - subStartMs) >= budgetMs) break;
+                                }
+                            }
+                            finally
+                            {
+                                VMDriver.BatchBroadcast = false;
+                                if (Lot != null && !Lot.Aborting) VMDriver.FlushBroadcast(Lot);
+                            }
+                            return true;
                         }
-                        finally
+
+                        if (ticksToRun <= 1)
                         {
-                            VMDriver.BatchBroadcast = false;
-                            if (Lot != null && !Lot.Aborting) VMDriver.FlushBroadcast(Lot);
+                            if (!RunSoloSubSlice(1, 28, targetSpeed)) return;
+                        }
+                        else
+                        {
+                            int firstHalf = (ticksToRun + 1) / 2;
+                            int secondHalf = ticksToRun - firstHalf;
+                            if (!RunSoloSubSlice(firstHalf, 13, targetSpeed)) return;
+                            if (Lot.SpeedMultiplier == targetSpeed && secondHalf > 0)
+                            {
+                                double midTickExactMs = (lastTick + 0.5) * (1000.0 / TICKRATE);
+                                SleepPreciseUntil(timeKeeper, midTickExactMs);
+                                if (!RunSoloSubSlice(secondHalf, 13, targetSpeed)) return;
+                            }
                         }
                         preTickAvatars = soloPreTickAvatars;
                     }
@@ -1543,28 +1602,53 @@ namespace FSO.Server.Servers.Lot.Domain
                         KeepAliveTicker = KEEP_ALIVE_PERIOD;
                     }
 
-                    long currentTickMs = ((lastTick + 1) * 1000) / TICKRATE;
-                    long targetTickMs = timeKeeper.ElapsedMilliseconds;
-
-                    long sleepTime = currentTickMs - targetTickMs;
-
-                    if (sleepTime > 0)
+                    if (soloOffline)
                     {
-                        Thread.Sleep((int)Math.Max(0, sleepTime));
-                    }
-                    else
-                    {
-                        if (-sleepTime > TIME_DILATION_THRESHOLD_MS && TIME_DILATION_ENABLED)
+                        double currentTickExactMs = (lastTick + 1) * (1000.0 / TICKRATE);
+                        double elapsedExactMs = timeKeeper.Elapsed.TotalMilliseconds;
+                        double sleepExactMs = currentTickExactMs - elapsedExactMs;
+
+                        if (sleepExactMs > 0.0)
                         {
-                            // skip forward in time
-                            long skipTime = ((-sleepTime) * TICKRATE) / 1000;
+                            SleepPreciseUntil(timeKeeper, currentTickExactMs);
+                        }
+                        else if (-sleepExactMs > TIME_DILATION_THRESHOLD_MS && TIME_DILATION_ENABLED)
+                        {
+                            long skipTime = (long)(((-sleepExactMs) * TICKRATE) / 1000.0);
                             lastTick += skipTime;
-                            skippedTimeMs -= sleepTime;
+                            skippedTimeMs -= (long)sleepExactMs;
 
                             if (skippedTimeMs > TIME_DILATION_SKIP_THRESHOLD_MS)
                             {
-                                if (!soloOffline) ResyncTime();
                                 skippedTimeMs = 0;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        long currentTickMs = ((lastTick + 1) * 1000) / TICKRATE;
+                        long targetTickMs = timeKeeper.ElapsedMilliseconds;
+
+                        long sleepTime = currentTickMs - targetTickMs;
+
+                        if (sleepTime > 0)
+                        {
+                            Thread.Sleep((int)Math.Max(0, sleepTime));
+                        }
+                        else
+                        {
+                            if (-sleepTime > TIME_DILATION_THRESHOLD_MS && TIME_DILATION_ENABLED)
+                            {
+                                // skip forward in time
+                                long skipTime = ((-sleepTime) * TICKRATE) / 1000;
+                                lastTick += skipTime;
+                                skippedTimeMs -= sleepTime;
+
+                                if (skippedTimeMs > TIME_DILATION_SKIP_THRESHOLD_MS)
+                                {
+                                    ResyncTime();
+                                    skippedTimeMs = 0;
+                                }
                             }
                         }
                     }
@@ -1576,6 +1660,10 @@ namespace FSO.Server.Servers.Lot.Domain
                 Host.Shutdown();
                 DereferenceLot();
                 return;
+            }
+            finally
+            {
+                if (highResTimer) WinMMTimeEndPeriod(1);
             }
         }
 

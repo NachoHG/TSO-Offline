@@ -29,6 +29,8 @@ namespace FSO.Server.Servers.Lot
 
         private LotHost Lots;
 
+        protected override bool UseTcpNoDelay => Config.Archive?.IsSoloOffline == true;
+
         public LotServer(LotServerConfiguration config, Ninject.IKernel kernel) : base(config, kernel)
         {
             this.Config = config;
