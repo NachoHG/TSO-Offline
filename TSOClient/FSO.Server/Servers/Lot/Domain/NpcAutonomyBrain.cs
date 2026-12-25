@@ -1392,6 +1392,11 @@ namespace FSO.Server.Servers.Lot.Domain
             return mul;
         }
 
+        internal static bool IsFriendlySocialWhitelisted(string interactionName)
+        {
+            return !string.IsNullOrEmpty(interactionName) && FriendlySocialWhitelist.Contains(interactionName);
+        }
+
         private static float GetResidentNeedBoostMultiplier(
             VMAvatar npc,
             bool isBed,
@@ -1399,8 +1404,23 @@ namespace FSO.Server.Servers.Lot.Domain
             bool isResidentialLot,
             int currentHour)
         {
-            short energy = npc.GetMotiveData(VMMotive.Energy);
-            short hygiene = npc.GetMotiveData(VMMotive.Hygiene);
+            return GetResidentCareMultiplier(
+                npc.GetMotiveData(VMMotive.Energy),
+                npc.GetMotiveData(VMMotive.Hygiene),
+                isBed,
+                isShowerOrTub,
+                isResidentialLot,
+                currentHour);
+        }
+
+        internal static float GetResidentCareMultiplier(
+            short energy,
+            short hygiene,
+            bool isBed,
+            bool isShowerOrTub,
+            bool isResidentialLot,
+            int currentHour)
+        {
             if (isBed && isResidentialLot && (currentHour >= 22 || currentHour < 7))
                 return energy < 35 ? 2.1f : 1.45f;
             if (isBed && energy < 20)
@@ -1448,7 +1468,20 @@ namespace FSO.Server.Servers.Lot.Domain
             bool isLotResident,
             bool hasOtherSimsOnLot)
         {
-            if (!isLotResident || !hasOtherSimsOnLot || !IsCookingOrFoodObject(obj))
+            return GetResidentGroupMealMultiplierForName(
+                rawName,
+                IsCookingOrFoodObject(obj),
+                isLotResident,
+                hasOtherSimsOnLot);
+        }
+
+        internal static float GetResidentGroupMealMultiplierForName(
+            string rawName,
+            bool isCookingOrFoodObj,
+            bool isLotResident,
+            bool hasOtherSimsOnLot)
+        {
+            if (!isLotResident || !hasOtherSimsOnLot || !isCookingOrFoodObj)
                 return 1.0f;
 
             string full = (rawName ?? string.Empty).ToLowerInvariant();
@@ -1483,12 +1516,27 @@ namespace FSO.Server.Servers.Lot.Domain
             bool isResidentialLot,
             bool isLotResident = false)
         {
+            return IsDisallowedAutonomousInteraction(
+                normName,
+                avatar.GetMotiveData(VMMotive.Energy),
+                isPlayerFreeWill,
+                isResidentialLot,
+                isLotResident);
+        }
+
+        internal static bool IsDisallowedAutonomousInteraction(
+            string normName,
+            short avatarEnergy,
+            bool isPlayerFreeWill,
+            bool isResidentialLot,
+            bool isLotResident = false)
+        {
             if (string.IsNullOrEmpty(normName))
                 return true;
 
             if (normName == "turn off" || normName.StartsWith("turn off "))
             {
-                if (avatar.GetMotiveData(VMMotive.Energy) >= -15)
+                if (avatarEnergy >= -15)
                     return true;
             }
 
@@ -1512,7 +1560,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return false;
         }
 
-        private static bool IsPassiveDecorInteraction(string normName)
+        internal static bool IsPassiveDecorInteraction(string normName)
         {
             if (string.IsNullOrEmpty(normName))
                 return false;

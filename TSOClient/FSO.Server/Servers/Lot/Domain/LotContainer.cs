@@ -155,11 +155,36 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private DynamicTuning BuildEffectiveTuning(out bool soloActive, out int friendMul, out int skillMul, out bool removeSoloPenalty)
         {
-            var result = JobLot
-                ? new DynamicTuning(BaseTuningEntries, JobTuningFilter)
-                : new DynamicTuning(BaseTuningEntries);
+            return BuildEffectiveTuning(
+                BaseTuningEntries,
+                IsSoloOffline,
+                ClientCount,
+                JobLot,
+                Config.Archive?.SoloOffline,
+                Content.Content.Get()?.WorldObjectGlobals?.Get("skillobjects"),
+                out soloActive,
+                out friendMul,
+                out skillMul,
+                out removeSoloPenalty);
+        }
 
-            soloActive = IsSoloOffline && ClientCount <= 1;
+        internal static DynamicTuning BuildEffectiveTuning(
+            List<DynTuningEntry> baseTuningEntries,
+            bool isSoloOffline,
+            int clientCount,
+            bool jobLot,
+            SoloOfflineConfig soloCfg,
+            Content.GameGlobal skillObjectsGlobal,
+            out bool soloActive,
+            out int friendMul,
+            out int skillMul,
+            out bool removeSoloPenalty)
+        {
+            var result = jobLot
+                ? new DynamicTuning(baseTuningEntries, JobTuningFilter)
+                : new DynamicTuning(baseTuningEntries);
+
+            soloActive = isSoloOffline && clientCount <= 1;
             if (!soloActive)
             {
                 friendMul = 1;
@@ -168,7 +193,6 @@ namespace FSO.Server.Servers.Lot.Domain
                 return result;
             }
 
-            var soloCfg = Config.Archive?.SoloOffline;
             friendMul = SoloOfflineConfig.ClampPacingMultiplier(soloCfg?.FriendshipGainMultiplier ?? 2);
             skillMul = SoloOfflineConfig.ClampPacingMultiplier(soloCfg?.SkillGainMultiplier ?? 2);
             removeSoloPenalty = soloCfg?.RemoveSoloSkillPenalty ?? true;
@@ -184,9 +208,9 @@ namespace FSO.Server.Servers.Lot.Domain
                 });
             }
 
-            if (!JobLot)
+            if (!jobLot)
             {
-                var semiglobal = Content.Content.Get().WorldObjectGlobals?.Get("skillobjects");
+                var semiglobal = skillObjectsGlobal;
 
                 if (skillMul > 1)
                 {

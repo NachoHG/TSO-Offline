@@ -282,12 +282,12 @@ namespace FSO.Server.Servers.Lot.Domain
             return _lotPersist.category == LotCategory.residence || _lotPersist.category == LotCategory.none;
         }
 
-        private static bool IsResidentialQuietHours(int hour)
+        internal static bool IsResidentialQuietHours(int hour)
         {
             return hour >= 22 || hour < 8;
         }
 
-        private static bool IsResidentialLateNight(int hour)
+        internal static bool IsResidentialLateNight(int hour)
         {
             return hour >= 23 || hour < 7;
         }
@@ -1640,7 +1640,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
         }
 
-        private void CleanupServiceNpcsForShutdown(VM lot)
+        internal void CleanupServiceNpcsForShutdown(VM lot)
         {
             if (lot?.Entities == null) return;
             var serviceNpcs = lot.Entities
@@ -1660,7 +1660,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
         }
 
-        private static bool IsNativeServiceNpcGuid(uint guid)
+        internal static bool IsNativeServiceNpcGuid(uint guid)
         {
             return guid == GUID_NPC_MAID || guid == GUID_NPC_REPAIRMAN || guid == GUID_NPC_GARDENER;
         }
@@ -1719,7 +1719,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 || text.Contains("juice bar");
         }
 
-        private static bool IsObjectBroken(VMEntity leader)
+        internal static bool IsObjectBroken(VMEntity leader)
         {
             if (leader == null) return false;
             if ((leader.MultitileGroup?.BaseObject?.TSOState as VMTSOObjectState)?.Broken == true)
@@ -2168,7 +2168,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 resident.Name, targetResidentUid, callerUid, bestInteraction.Name, bestLeader.ObjectID);
         }
 
-        private bool TryRunResidentLotMaintenance(VM lot, int currentHour)
+        internal bool TryRunResidentLotMaintenance(VM lot, int currentHour)
         {
             // Two-pass resident selection: prefer idle resident (owner first), otherwise an
             // interruptible resident doing casual leisure/skill work (never sleeping, cooking,

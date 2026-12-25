@@ -107,6 +107,33 @@ namespace FSO.Server.Utils
             if (targetCount <= 0)
                 return null;
 
+            var femaleHeads = LoadCollectionOutfitIds(content, "ea_female_heads.col");
+            var femaleBodies = LoadCollectionOutfitIds(content, "ea_female.col");
+            var maleHeads = LoadCollectionOutfitIds(content, "ea_male_heads.col");
+            var maleBodies = LoadCollectionOutfitIds(content, "ea_male.col");
+
+            return EnsureSeededWithOutfitPools(daFactory, femaleHeads, femaleBodies, maleHeads, maleBodies, shardId, archiveConfig);
+        }
+
+        internal static uint? EnsureSeededWithOutfitPools(
+            IDAFactory daFactory,
+            IReadOnlyList<ulong> femaleHeads,
+            IReadOnlyList<ulong> femaleBodies,
+            IReadOnlyList<ulong> maleHeads,
+            IReadOnlyList<ulong> maleBodies,
+            int shardId,
+            ArchiveConfiguration archiveConfig)
+        {
+            if (daFactory == null || archiveConfig == null)
+                return null;
+
+            if (!archiveConfig.IsSoloOffline || !(archiveConfig.SoloOffline?.EnableNpcNeighbors ?? true))
+                return null;
+
+            int targetCount = Math.Clamp(archiveConfig.SoloOffline?.NpcCatalogSize ?? 8, 0, 16);
+            if (targetCount <= 0)
+                return null;
+
             lock (SeedLock)
             {
             using var da = daFactory.Get();
@@ -150,12 +177,8 @@ namespace FSO.Server.Utils
                 return sysUser.user_id;
             }
 
-            var femaleHeads = LoadCollectionOutfitIds(content, "ea_female_heads.col");
-            var femaleBodies = LoadCollectionOutfitIds(content, "ea_female.col");
-            var maleHeads = LoadCollectionOutfitIds(content, "ea_male_heads.col");
-            var maleBodies = LoadCollectionOutfitIds(content, "ea_male.col");
-
-            if (femaleHeads.Count == 0 || femaleBodies.Count == 0 || maleHeads.Count == 0 || maleBodies.Count == 0)
+            if (femaleHeads == null || femaleBodies == null || maleHeads == null || maleBodies == null
+                || femaleHeads.Count == 0 || femaleBodies.Count == 0 || maleHeads.Count == 0 || maleBodies.Count == 0)
             {
                 LOG.Warn("SoloNpcSeeder found empty avatar outfit collections; skipping NPC creation.");
                 return sysUser.user_id;

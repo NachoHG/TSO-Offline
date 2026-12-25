@@ -21,6 +21,24 @@ dotnet build TSOClient/FSO.Windows/FSO.Windows.csproj -c Release --no-restore -m
 dotnet build TSOClient/FSO.Server.Core/FSO.Server.Core.csproj -c Release --no-restore -m:1 --disable-build-servers
 ```
 
+### Testing & Headless Verification (`FSO.SoloOffline.Tests`)
+
+**Mandatory rule:** Always pass `FSO.SoloOffline.Tests` (Level 1 + Level 2) and both `Release` builds above before closing any phase.
+
+- **Strict isolation:** Every test works exclusively in memory or inside isolated `%TEMP%\fso_*` directories deleted on teardown. Tests must **never** write to real `fsoarchive.db`, `archiveConfig.json`, `solo_clock.json`, real `.fsov` files, or `Archivos-Juego`.
+- **Commands** (run from `C:\Proyectos\TSO-Offline\FreeSO`):
+```powershell
+# Full suite (Level 1 Unit + Level 2 Headless real VM)
+dotnet test TSOClient/FSO.SoloOffline.Tests/FSO.SoloOffline.Tests.csproj -c Release --no-restore -m:1 --disable-build-servers
+
+# Level 1 only (fast unit & invariant tests, no TSO assets needed)
+dotnet test TSOClient/FSO.SoloOffline.Tests/FSO.SoloOffline.Tests.csproj -c Release --no-restore -m:1 --disable-build-servers --filter "Level=Unit"
+
+# Level 2 only (headless real VM simulation against read-only Archivos-Juego + %TEMP% copy of lot 503)
+dotnet test TSOClient/FSO.SoloOffline.Tests/FSO.SoloOffline.Tests.csproj -c Release --no-restore -m:1 --disable-build-servers --filter "Level=Headless"
+```
+- **Headless tip:** `Content.Init(basePath, ContentMode.SERVER)` requires `basePath` to end with a trailing directory separator (`\` or `/`), otherwise `_ScanFiles` produces leading-separator paths and `FAR3Archive` fails to locate archives.
+
 ## 3. Key Files by Phase
 
 ### Phase 0 — Architecture & Design Docs
@@ -61,7 +79,7 @@ dotnet build TSOClient/FSO.Server.Core/FSO.Server.Core.csproj -c Release --no-re
 - `TSOClient/tso.client/UI/Panels/UIUCP.cs`, `TSOClient/tso.client/UI/Screens/CoreGameScreen.cs` — HUD clock, City Map lighting, and pre-sync lot clock read `SoloOfflineClock` when enabled.
 - `TSOClient/tso.client/UI/Panels/UISoloOfflineOptionsDialog.cs` — Live toggles and `1x / 2x / 3x` cycle buttons for friendship/skill pacing + `events.json` notice.
 
-### Phase 3B — Ask Resident for Group Meal & Automatic Resident Lot Maintenance (Uncommitted)
+### Phase 3B — Ask Resident for Group Meal & Automatic Resident Lot Maintenance (`10e343b42`)
 - `"Pedir comida (Group Meal)"`:
   - `TSOClient/tso.simantics/Entities/VMEntity.cs` — Added `Action CustomAction` on `VMPieMenuInteraction`.
   - `TSOClient/tso.client/UI/Panels/UIPieMenu.cs` — Propagated and invoked `CustomAction` before standard interaction dispatch.
