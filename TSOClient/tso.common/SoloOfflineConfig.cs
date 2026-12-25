@@ -22,6 +22,7 @@ namespace FSO.Common
         private volatile bool _enableNpcNeighbors = true;
         private volatile bool _npcAllowSocialInit = true;
         private volatile bool _enablePlayerFreeWill = false;
+        private volatile bool _enableLotOwnerNpcs = true;
 
         [JsonProperty("autoPauseInBuyBuild")]
         public bool AutoPauseInBuyBuild
@@ -63,6 +64,13 @@ namespace FSO.Common
             set => _enablePlayerFreeWill = value;
         }
 
+        [JsonProperty("enableLotOwnerNpcs")]
+        public bool EnableLotOwnerNpcs
+        {
+            get => _enableLotOwnerNpcs;
+            set => _enableLotOwnerNpcs = value;
+        }
+
         public SoloOfflineConfig Clone()
         {
             return new SoloOfflineConfig
@@ -78,6 +86,7 @@ namespace FSO.Common
                 NpcVisitDurationMinutes = NpcVisitDurationMinutes,
                 NpcAllowSocialInit = NpcAllowSocialInit,
                 EnablePlayerFreeWill = EnablePlayerFreeWill,
+                EnableLotOwnerNpcs = EnableLotOwnerNpcs,
             };
         }
     }

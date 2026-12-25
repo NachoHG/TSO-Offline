@@ -26,6 +26,8 @@ namespace FSO.Server.Servers.Lot.Domain
     {
         public long SimTick;
         public bool IsResidentialLot;
+        public bool IsLotResident;
+        public int CurrentHour = 12;
         public bool AllowSocialInit;
         public bool HumanEligibleForSocial;
         public bool IsPlayerFreeWill;
@@ -321,6 +323,13 @@ namespace FSO.Server.Servers.Lot.Domain
                     });
                     LOG.Info("NPC '{0}' (id={1}) disconnected from EOD and cancelled '{2}'.", npc.Name, npcId, active.Name);
                 }
+                return;
+            }
+
+            // Never watchdog-cancel an NPC who is peacefully sleeping (e.g. a resident in their own bed).
+            if (npc.GetMotiveData(VMMotive.SleepState) > 0)
+            {
+                _activeActionTracker.Remove(npcId);
                 return;
             }
 
@@ -754,7 +763,11 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             long simTick = ctx.SimTick;
             bool isResidentialLot = ctx.IsResidentialLot;
+            bool isLotResident = ctx.IsLotResident;
+            int currentHour = ctx.CurrentHour;
             bool isPlayerFreeWill = ctx.IsPlayerFreeWill;
+            bool isVisitorOnResidential = !isPlayerFreeWill && !isLotResident && isResidentialLot;
+            bool hasOtherSims = isLotResident && HasOtherActiveSimsOnLot(vm, npc);
             var humanTargetObjIds = ctx.ProtectedHumanLeaderObjIds;
             var npcUsageCounts = ctx.NpcObjectUsageCounts;
 
@@ -829,20 +842,34 @@ namespace FSO.Server.Servers.Lot.Domain
                     bool isBed = IsBedObject(obj);
                     if (isBed)
                     {
-                        if (!isPlayerFreeWill && isResidentialLot)
+                        if (isVisitorOnResidential)
                             continue;
-                        if (isPlayerFreeWill && npc.GetMotiveData(VMMotive.Energy) >= 35)
+                        if (isLotResident)
+                        {
+                            bool isNight = isResidentialLot && (currentHour >= 22 || currentHour < 7);
+                            short energy = npc.GetMotiveData(VMMotive.Energy);
+                            if (isNight ? energy >= 65 : energy >= 25)
+                                continue;
+                        }
+                        else if (isPlayerFreeWill && npc.GetMotiveData(VMMotive.Energy) >= 35)
+                        {
                             continue;
+                        }
                     }
 
                     int npcUsageCount = (npcUsageCounts != null && npcUsageCounts.TryGetValue(obj.ObjectID, out int cnt)) ? cnt : 0;
                     bool isShowerOrTub = IsShowerOrBathtub(obj);
                     if (isShowerOrTub)
                     {
-                        if (!isPlayerFreeWill)
+                        if (isVisitorOnResidential)
+                            continue;
+                        if (isLotResident)
                         {
-                            if (isResidentialLot)
+                            if (npc.GetMotiveData(VMMotive.Hygiene) >= 45 || npcUsageCount > 0)
                                 continue;
+                        }
+                        else if (!isPlayerFreeWill)
+                        {
                             if (npc.GetMotiveData(VMMotive.Hygiene) >= 10 || npcUsageCount > 0)
                                 continue;
                         }
@@ -875,7 +902,7 @@ namespace FSO.Server.Servers.Lot.Domain
                         if (advertisements == null || advertisements.Length == 0) continue;
 
                         // On residential lots, avoid claiming beds/energy objects for visitors.
-                        if (!isPlayerFreeWill && isResidentialLot && AdvertisesPositiveMotive(entry, VMMotive.Energy))
+                        if (isVisitorOnResidential && AdvertisesPositiveMotive(entry, VMMotive.Energy))
                             continue;
 
                         var action = obj.GetAction((int)id, npc, vm.Context, false);
@@ -923,7 +950,7 @@ namespace FSO.Server.Servers.Lot.Domain
                         if (first == null) continue;
 
                         string firstNorm = NormalizeInteractionName(first.Name);
-                        if (IsDisallowedAutonomousInteraction(firstNorm, npc, isPlayerFreeWill, isResidentialLot))
+                        if (IsDisallowedAutonomousInteraction(firstNorm, npc, isPlayerFreeWill, isResidentialLot, isLotResident))
                             continue;
 
                         bool isPassive = IsPassiveDecorInteraction(firstNorm);
@@ -984,6 +1011,8 @@ namespace FSO.Server.Servers.Lot.Domain
 
                         if (isPlayerFreeWill)
                             score *= GetPlayerNeedBoostMultiplier(npc, obj, entry, isBed, isShowerOrTub);
+                        else if (isLotResident)
+                            score *= GetResidentNeedBoostMultiplier(npc, isBed, isShowerOrTub, isResidentialLot, currentHour) * GetTraitScoreMultiplier(trait, obj, entry);
                         else
                             score *= GetTraitScoreMultiplier(trait, obj, entry);
 
@@ -1002,11 +1031,12 @@ namespace FSO.Server.Servers.Lot.Domain
                             foreach (var item in pie)
                             {
                                 string itemNorm = NormalizeInteractionName(item.Name);
-                                if (IsDisallowedAutonomousInteraction(itemNorm, npc, isPlayerFreeWill, isResidentialLot))
+                                if (IsDisallowedAutonomousInteraction(itemNorm, npc, isPlayerFreeWill, isResidentialLot, isLotResident))
                                     continue;
 
                                 bool itemPassive = IsPassiveDecorInteraction(itemNorm);
-                                item.Score = itemPassive && !isPassive ? score * 0.08f : score;
+                                float groupMealMul = GetResidentGroupMealMultiplier(obj, item.Name, isLotResident, hasOtherSims);
+                                item.Score = (itemPassive && !isPassive ? score * 0.08f : score) * groupMealMul;
                                 item.Callee = obj;
                                 if (itemPassive)
                                     passiveActions.Add((item, isShowerOrTub));
@@ -1101,7 +1131,11 @@ namespace FSO.Server.Servers.Lot.Domain
                 return;
 
             bool isResidentialLot = ctx.IsResidentialLot;
+            bool isLotResident = ctx.IsLotResident;
+            int currentHour = ctx.CurrentHour;
             bool isPlayerFreeWill = ctx.IsPlayerFreeWill;
+            bool isVisitorOnResidential = !isPlayerFreeWill && !isLotResident && isResidentialLot;
+            bool hasOtherSims = isLotResident && HasOtherActiveSimsOnLot(vm, avatar);
             var humanTargetObjIds = ctx.ProtectedHumanLeaderObjIds;
             var npcUsageCounts = ctx.NpcObjectUsageCounts;
             var pos1 = avatar.Position;
@@ -1144,20 +1178,34 @@ namespace FSO.Server.Servers.Lot.Domain
                 bool isBed = IsBedObject(obj);
                 if (isBed)
                 {
-                    if (!isPlayerFreeWill && isResidentialLot)
+                    if (isVisitorOnResidential)
                         continue;
-                    if (isPlayerFreeWill && avatar.GetMotiveData(VMMotive.Energy) >= 35)
+                    if (isLotResident)
+                    {
+                        bool isNight = isResidentialLot && (currentHour >= 22 || currentHour < 7);
+                        short energy = avatar.GetMotiveData(VMMotive.Energy);
+                        if (isNight ? energy >= 65 : energy >= 25)
+                            continue;
+                    }
+                    else if (isPlayerFreeWill && avatar.GetMotiveData(VMMotive.Energy) >= 35)
+                    {
                         continue;
+                    }
                 }
 
                 int npcUsageCount = (npcUsageCounts != null && npcUsageCounts.TryGetValue(obj.ObjectID, out int cnt)) ? cnt : 0;
                 bool isShowerOrTub = IsShowerOrBathtub(obj);
                 if (isShowerOrTub)
                 {
-                    if (!isPlayerFreeWill)
+                    if (isVisitorOnResidential)
+                        continue;
+                    if (isLotResident)
                     {
-                        if (isResidentialLot)
+                        if (avatar.GetMotiveData(VMMotive.Hygiene) >= 45 || npcUsageCount > 0)
                             continue;
+                    }
+                    else if (!isPlayerFreeWill)
+                    {
                         if (avatar.GetMotiveData(VMMotive.Hygiene) >= 10 || npcUsageCount > 0)
                             continue;
                     }
@@ -1206,12 +1254,13 @@ namespace FSO.Server.Servers.Lot.Domain
 
                     string norm = NormalizeInteractionName(item.Name);
                     if (string.IsNullOrEmpty(norm)) continue;
-                    if (IsDisallowedAutonomousInteraction(norm, avatar, isPlayerFreeWill, isResidentialLot))
+                    if (IsDisallowedAutonomousInteraction(norm, avatar, isPlayerFreeWill, isResidentialLot, isLotResident))
                         continue;
                     if (IsPassiveDecorInteraction(norm))
                         continue;
 
-                    float score = ScoreNonAutonomyInteraction(avatar, obj, norm, trait, isPlayerFreeWill, isBed, isShowerOrTub);
+                    float score = ScoreNonAutonomyInteraction(avatar, obj, norm, trait, isPlayerFreeWill, isLotResident, isBed, isShowerOrTub);
+                    score *= GetResidentGroupMealMultiplier(obj, item.Name, isLotResident, hasOtherSims);
                     score /= (1f + 0.02f * distance);
                     score *= recencyMul;
                     if (joinable && npcUsageCount == 1)
@@ -1265,6 +1314,7 @@ namespace FSO.Server.Servers.Lot.Domain
             string normName,
             NpcPersonalityTrait trait,
             bool isPlayerFreeWill,
+            bool isLotResident,
             bool isBed,
             bool isShowerOrTub)
         {
@@ -1275,6 +1325,7 @@ namespace FSO.Server.Servers.Lot.Domain
             float bladderNeed = Math.Clamp((55 - avatar.GetMotiveData(VMMotive.Bladder)) / 100f, 0.05f, 1.0f);
             float hygieneNeed = Math.Clamp((60 - avatar.GetMotiveData(VMMotive.Hygiene)) / 100f, 0.05f, 1.0f);
             float energyNeed = Math.Clamp((50 - avatar.GetMotiveData(VMMotive.Energy)) / 100f, 0.05f, 1.0f);
+            bool canUseHomeComforts = isPlayerFreeWill || isLotResident;
 
             float score = 0.0005f;
             if (objDef != null)
@@ -1284,7 +1335,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 if (objDef.RatingHunger > 0) score += 0.0015f * hungerNeed;
                 if (objDef.RatingBladder > 0) score += 0.0018f * bladderNeed;
                 if (objDef.RatingHygiene > 0) score += 0.0012f * hygieneNeed;
-                if (objDef.RatingEnergy > 0 && isPlayerFreeWill) score += 0.0016f * energyNeed;
+                if (objDef.RatingEnergy > 0 && canUseHomeComforts) score += 0.0016f * energyNeed;
             }
 
             if (normName.Contains("watch") || normName.Contains("play") || normName.Contains("dance") || normName.Contains("turn on") || normName.Contains("read"))
@@ -1295,9 +1346,9 @@ namespace FSO.Server.Servers.Lot.Domain
                 score += 0.0015f * hungerNeed;
             else if (normName.Contains("use") && objDef != null && objDef.RatingBladder > 0)
                 score += 0.0020f * bladderNeed;
-            else if (isShowerOrTub && isPlayerFreeWill)
+            else if (isShowerOrTub && canUseHomeComforts)
                 score += 0.0020f * hygieneNeed;
-            else if (isBed && isPlayerFreeWill)
+            else if (isBed && canUseHomeComforts)
                 score += 0.0022f * energyNeed;
             else if (normName.Contains("clean") || normName.Contains("flush") || normName.Contains("water"))
                 score += 0.00025f;
@@ -1341,6 +1392,73 @@ namespace FSO.Server.Servers.Lot.Domain
             return mul;
         }
 
+        private static float GetResidentNeedBoostMultiplier(
+            VMAvatar npc,
+            bool isBed,
+            bool isShowerOrTub,
+            bool isResidentialLot,
+            int currentHour)
+        {
+            short energy = npc.GetMotiveData(VMMotive.Energy);
+            short hygiene = npc.GetMotiveData(VMMotive.Hygiene);
+            if (isBed && isResidentialLot && (currentHour >= 22 || currentHour < 7))
+                return energy < 35 ? 2.1f : 1.45f;
+            if (isBed && energy < 20)
+                return 1.8f;
+            if (isShowerOrTub && hygiene < 20)
+                return 1.8f;
+            return 1.0f;
+        }
+
+        private static bool HasOtherActiveSimsOnLot(VM vm, VMAvatar self)
+        {
+            var avatars = vm?.Context?.ObjectQueries?.Avatars;
+            if (avatars == null) return false;
+            foreach (var ent in avatars)
+            {
+                if (ent is VMAvatar a && a != self && a.PersistID != 0 && !a.Dead && a.KillTimeout == -1)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsCookingOrFoodObject(VMEntity obj)
+        {
+            if (obj == null) return false;
+            var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
+            if (objDef != null && objDef.RatingHunger > 0)
+                return true;
+
+            string text = GetObjectSearchText(obj);
+            return text.Contains("fridge")
+                || text.Contains("refrigerator")
+                || text.Contains("stove")
+                || text.Contains("oven")
+                || text.Contains("grill")
+                || text.Contains("barbecue")
+                || text.Contains("bbq")
+                || text.Contains("microwave")
+                || text.Contains("buffet")
+                || text.Contains("food");
+        }
+
+        private static float GetResidentGroupMealMultiplier(
+            VMEntity obj,
+            string rawName,
+            bool isLotResident,
+            bool hasOtherSimsOnLot)
+        {
+            if (!isLotResident || !hasOtherSimsOnLot || !IsCookingOrFoodObject(obj))
+                return 1.0f;
+
+            string full = (rawName ?? string.Empty).ToLowerInvariant();
+            if (full.Contains("group meal") || full.Contains("serve") || full.Contains("family meal"))
+                return 1.55f;
+            if (full.Contains("single") || full.Contains("quick meal") || full.Contains("snack") || full.Contains("have meal"))
+                return 0.72f;
+            return 1.0f;
+        }
+
         private static string NormalizeInteractionName(string rawName)
         {
             if (string.IsNullOrWhiteSpace(rawName))
@@ -1362,7 +1480,8 @@ namespace FSO.Server.Servers.Lot.Domain
             string normName,
             VMAvatar avatar,
             bool isPlayerFreeWill,
-            bool isResidentialLot)
+            bool isResidentialLot,
+            bool isLotResident = false)
         {
             if (string.IsNullOrEmpty(normName))
                 return true;
@@ -1380,7 +1499,7 @@ namespace FSO.Server.Servers.Lot.Domain
                     return true;
             }
 
-            if (!isPlayerFreeWill && isResidentialLot)
+            if (!isPlayerFreeWill && !isLotResident && isResidentialLot)
             {
                 for (int i = 0; i < VisitorResidentialBlockedTerms.Length; i++)
                 {

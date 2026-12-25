@@ -60,12 +60,12 @@ namespace FSO.Client.UI.Panels
 
             if (IsSoloOfflineActive())
             {
-                SoloOfflineButton = new UIButton
+                var soloTex = Content.Content.Get().CustomUI.Get("archive_solo_options.png").Get(GameFacade.GraphicsDevice);
+                SoloOfflineButton = new UIButton(soloTex)
                 {
-                    X = 167,
-                    Y = 67,
-                    Width = 54,
-                    Caption = "Solo",
+                    ImageStates = 4,
+                    X = 170,
+                    Y = 64,
                     Tooltip = "Opciones de Solo Offline",
                 };
                 SoloOfflineButton.OnButtonClick += SoloOfflineButton_OnButtonClick;

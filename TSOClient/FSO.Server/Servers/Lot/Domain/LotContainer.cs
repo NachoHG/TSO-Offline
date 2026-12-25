@@ -2314,6 +2314,13 @@ namespace FSO.Server.Servers.Lot.Domain
             }
             avatar.ChangedRels.Clear();
             var dbState = StateToDb(statevm);
+            if (NpcManager != null && NpcManager.TryGetResidentOutfitSnapshot(avatar.PersistID, out var origOutfits))
+            {
+                dbState.body = origOutfits.Body;
+                dbState.body_swimwear = origOutfits.Swimwear;
+                dbState.body_sleepwear = origOutfits.Sleepwear;
+                dbState.body_current = origOutfits.BodyCurrent;
+            }
             dbState.avatar_id = avatar.PersistID;
             var pid = avatar.PersistID;
 

@@ -16,11 +16,13 @@ namespace FSO.Client.UI.Panels
         private readonly UIButton NpcNeighborsCheck;
         private readonly UIButton NpcSocialInitCheck;
         private readonly UIButton AutoPauseCheck;
+        private readonly UIButton LotOwnerNpcsCheck;
         private readonly UILabel NpcSocialInitLabel;
+        private readonly UILabel LotOwnerNpcsLabel;
 
         public UISoloOfflineOptionsDialog() : base(UIDialogStyle.OK, true)
         {
-            SetSize(440, 250);
+            SetSize(440, 282);
             Caption = "Opciones de Solo Offline";
 
             var subtitle = new UILabel
@@ -61,6 +63,13 @@ namespace FSO.Client.UI.Panels
                 "Auto-pausa en Comprar/Construir",
                 "Pausa el tiempo automáticamente al abrir Comprar/Construir y lo reanuda al volver a Vivir.",
                 () => ApplyToggle(c => c.AutoPauseInBuyBuild = !c.AutoPauseInBuyBuild));
+
+            (LotOwnerNpcsCheck, LotOwnerNpcsLabel) = AddToggleRow(
+                checkboxTex,
+                204,
+                "Residentes reales en casas ajenas",
+                "Al visitar solares de otros propietarios, hace aparecer al dueño y compañeros de piso reales como residentes NPC.",
+                () => ApplyToggle(c => c.EnableLotOwnerNpcs = !c.EnableLotOwnerNpcs));
 
             OKButton.OnButtonClick += (btn) =>
             {
@@ -132,10 +141,13 @@ namespace FSO.Client.UI.Panels
             NpcNeighborsCheck.Selected = cfg.EnableNpcNeighbors;
             NpcSocialInitCheck.Selected = cfg.NpcAllowSocialInit;
             AutoPauseCheck.Selected = cfg.AutoPauseInBuyBuild;
+            LotOwnerNpcsCheck.Selected = cfg.EnableLotOwnerNpcs;
 
-            float socialOpacity = cfg.EnableNpcNeighbors ? 1.0f : 0.55f;
-            NpcSocialInitCheck.Opacity = socialOpacity;
-            NpcSocialInitLabel.Opacity = socialOpacity;
+            float subNpcOpacity = cfg.EnableNpcNeighbors ? 1.0f : 0.55f;
+            NpcSocialInitCheck.Opacity = subNpcOpacity;
+            NpcSocialInitLabel.Opacity = subNpcOpacity;
+            LotOwnerNpcsCheck.Opacity = subNpcOpacity;
+            LotOwnerNpcsLabel.Opacity = subNpcOpacity;
             Invalidate();
         }
     }
