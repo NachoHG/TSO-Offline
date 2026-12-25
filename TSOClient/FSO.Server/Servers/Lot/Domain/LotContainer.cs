@@ -109,6 +109,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private HashSet<IVoltronSession> SessionsToRelease = new HashSet<IVoltronSession>();
         private List<DbRelationship> RelationshipsToSave = new List<DbRelationship>();
+        private List<DynTuningEntry> BaseTuningEntries = new List<DynTuningEntry>();
         private DynamicTuning Tuning;
 
         public static readonly int TICKRATE = 30;
@@ -137,7 +138,115 @@ namespace FSO.Server.Servers.Lot.Domain
         private bool IsSoloOffline => Config.Archive?.IsSoloOffline ?? false;
         private bool SoloSpeedControlsEnabled => IsSoloOffline && (Config.Archive?.SoloOffline?.EnableSpeedControls ?? true);
         private bool SoloTimeoutsDisabled => IsSoloOffline && (Config.Archive?.SoloOffline?.DisableMultiplayerTimeouts ?? true);
+        private bool SoloUnifiedClockEnabled => IsSoloOffline
+            && (Config.Archive?.SoloOffline?.EnableUnifiedOfflineClock ?? true)
+            && SoloOfflineClock.IsInitialized;
         private bool IsSpectatorMode;
+
+        private bool _appliedSoloTuningActive;
+        private int _appliedFriendshipMul = 1;
+        private int _appliedSkillMul = 1;
+        private bool _appliedRemoveSoloPenalty;
+        private bool _appliedUnifiedClockActive;
+        private bool _soloClockStateInitialized;
+
+        private static readonly short[] DefaultSkillTimings = [400, 800, 1200, 1600, 2000, 2400, 2800, 3200, 3600, 4000, 7800];
+        private static readonly short[] DefaultSkillPalBonus = [0, 12, 12, 22, 22, 7];
+
+        private DynamicTuning BuildEffectiveTuning(out bool soloActive, out int friendMul, out int skillMul, out bool removeSoloPenalty)
+        {
+            var result = JobLot
+                ? new DynamicTuning(BaseTuningEntries, JobTuningFilter)
+                : new DynamicTuning(BaseTuningEntries);
+
+            soloActive = IsSoloOffline && ClientCount <= 1;
+            if (!soloActive)
+            {
+                friendMul = 1;
+                skillMul = 1;
+                removeSoloPenalty = false;
+                return result;
+            }
+
+            var soloCfg = Config.Archive?.SoloOffline;
+            friendMul = SoloOfflineConfig.ClampPacingMultiplier(soloCfg?.FriendshipGainMultiplier ?? 2);
+            skillMul = SoloOfflineConfig.ClampPacingMultiplier(soloCfg?.SkillGainMultiplier ?? 2);
+            removeSoloPenalty = soloCfg?.RemoveSoloSkillPenalty ?? true;
+
+            if (friendMul > 1)
+            {
+                result.AddTuning(new DynTuningEntry
+                {
+                    tuning_type = SoloOfflineConfig.TUNING_TYPE_SOLO_OFFLINE,
+                    tuning_table = SoloOfflineConfig.TUNING_TABLE_PACING,
+                    tuning_index = SoloOfflineConfig.TUNING_INDEX_FRIENDSHIP_MUL,
+                    value = friendMul
+                });
+            }
+
+            if (!JobLot)
+            {
+                var semiglobal = Content.Content.Get().WorldObjectGlobals?.Get("skillobjects");
+
+                if (skillMul > 1)
+                {
+                    var originalTable = semiglobal?.Resource?.Tuning?.GetTable(8200);
+                    for (int i = 0; i < 11; i++)
+                    {
+                        float currentBase = result.GetTuning("skillobjects.iff", 8, i)
+                            ?? (originalTable != null ? originalTable.GetKey(i).Value : DefaultSkillTimings[i]);
+                        short scaled = (short)Math.Max(1, (int)Math.Round(currentBase / skillMul));
+                        result.AddTuning(new DynTuningEntry
+                        {
+                            tuning_type = "skillobjects.iff",
+                            tuning_table = 8,
+                            tuning_index = i,
+                            value = scaled
+                        });
+                    }
+
+                    float baseAbove10 = result.GetTuning("global.iff", 29, 1) ?? 800f;
+                    short scaledAbove10 = (short)Math.Max(1, (int)Math.Round(baseAbove10 / skillMul));
+                    result.AddTuning(new DynTuningEntry
+                    {
+                        tuning_type = "global.iff",
+                        tuning_table = 29,
+                        tuning_index = 1,
+                        value = scaledAbove10
+                    });
+                }
+
+                if (removeSoloPenalty)
+                {
+                    // Only inject solo skill pal bonus if events.json has not already moved it into slot 0.
+                    // Intentionally touches ONLY skillobjects.iff table 6 (8198 - non-payout skill pals),
+                    // leaving money payout tables (table 4 / income_mul) untouched.
+                    float existingSlot0 = result.GetTuning("skillobjects.iff", 6, 0) ?? 0f;
+                    if (existingSlot0 <= 0f)
+                    {
+                        var skillTable = semiglobal?.Resource?.Tuning?.GetTable(8198);
+                        int bonusSkill = 0;
+                        for (int i = 0; i < 6; i++)
+                        {
+                            bonusSkill += skillTable != null ? skillTable.GetKey(i).Value : DefaultSkillPalBonus[i];
+                        }
+
+                        for (int i = 0; i < 6; i++)
+                        {
+                            result.AddTuning(new DynTuningEntry
+                            {
+                                tuning_type = "skillobjects.iff",
+                                tuning_table = 6,
+                                tuning_index = i,
+                                value = i == 0 ? (short)bonusSkill : (short)0
+                            });
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
 
         private void UpdateSoloOfflineState()
         {
@@ -150,6 +259,47 @@ namespace FSO.Server.Servers.Lot.Domain
             if (!canControlSpeed && lot.SpeedMultiplier != 1)
             {
                 lot.ForwardCommand(new VMNetSetSpeedCmd { SpeedMultiplier = 1 });
+            }
+
+            bool soloActiveNow = IsSoloOffline && ClientCount <= 1;
+            var soloCfg = Config.Archive?.SoloOffline;
+            int targetFriend = soloActiveNow ? SoloOfflineConfig.ClampPacingMultiplier(soloCfg?.FriendshipGainMultiplier ?? 2) : 1;
+            int targetSkill = soloActiveNow ? SoloOfflineConfig.ClampPacingMultiplier(soloCfg?.SkillGainMultiplier ?? 2) : 1;
+            bool targetRemovePenalty = soloActiveNow && (soloCfg?.RemoveSoloSkillPenalty ?? true);
+
+            if (soloActiveNow != _appliedSoloTuningActive
+                || targetFriend != _appliedFriendshipMul
+                || targetSkill != _appliedSkillMul
+                || targetRemovePenalty != _appliedRemoveSoloPenalty)
+            {
+                Tuning = BuildEffectiveTuning(out _appliedSoloTuningActive, out _appliedFriendshipMul, out _appliedSkillMul, out _appliedRemoveSoloPenalty);
+                if (lot.Tuning == null || (lot.Tuning.GetTuning("forcedTuning", 0, 0) ?? 0f) == 0f)
+                {
+                    lot.ForwardCommand(new VMNetTuningCmd()
+                    {
+                        Tuning = Tuning
+                    });
+                }
+            }
+
+            bool unifiedClockNow = SoloUnifiedClockEnabled && ClientCount <= 1;
+            if (!_soloClockStateInitialized)
+            {
+                _soloClockStateInitialized = true;
+                _appliedUnifiedClockActive = unifiedClockNow;
+            }
+            else if (unifiedClockNow != _appliedUnifiedClockActive)
+            {
+                _appliedUnifiedClockActive = unifiedClockNow;
+                if (!unifiedClockNow)
+                {
+                    ResyncTime();
+                }
+                else if (lot.Context?.Clock != null && ClientCount == 1)
+                {
+                    var clk = lot.Context.Clock;
+                    SoloOfflineClock.UpdateFromLot(clk.Hours, clk.Minutes, clk.Seconds, clk.DayOfMonth, clk.Month, clk.Year);
+                }
             }
         }
 
@@ -227,7 +377,8 @@ namespace FSO.Server.Servers.Lot.Domain
             "oj-rest-controller.iff",
             "oj-robotfactorycontroller.iff",
             "oj-nc-controller.iff",
-            "income_mul"
+            "income_mul",
+            SoloOfflineConfig.TUNING_TYPE_SOLO_OFFLINE
         ];
 
         public LotContainer(IDAFactory da, LotContext context, ILotHost host, IKernel kernel, LotServerConfiguration config, IRealestateDomain realestate)
@@ -264,7 +415,8 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 using (var db = DAFactory.Get())
                 {
-                    Tuning = new DynamicTuning(db.Tuning.All(), JobTuningFilter);
+                    BaseTuningEntries = new List<DynTuningEntry>(db.Tuning.All());
+                    Tuning = BuildEffectiveTuning(out _appliedSoloTuningActive, out _appliedFriendshipMul, out _appliedSkillMul, out _appliedRemoveSoloPenalty);
                 }
 
                 for (int y = 0; y < 3; y++)
@@ -295,7 +447,8 @@ namespace FSO.Server.Servers.Lot.Domain
                 using (var db = DAFactory.Get())
                 {
                     LotAdj = skipAdj ? [] : db.Lots.GetAdjToLocation(context.ShardId, LotPersist.location);
-                    Tuning = new DynamicTuning(db.Tuning.All());
+                    BaseTuningEntries = new List<DynTuningEntry>(db.Tuning.All());
+                    Tuning = BuildEffectiveTuning(out _appliedSoloTuningActive, out _appliedFriendshipMul, out _appliedSkillMul, out _appliedRemoveSoloPenalty);
                 }
 
                 LotRoommates = new List<DbRoommate>();
@@ -310,7 +463,8 @@ namespace FSO.Server.Servers.Lot.Domain
                     LotPersist = db.Lots.Get(context.DbId);
                     LotAdj = skipAdj ? [] : db.Lots.GetAdjToLocation(context.ShardId, VisualLocation);
                     LotRoommates = db.Roommates.GetLotRoommates(context.DbId);
-                    Tuning = new DynamicTuning(db.Tuning.All());
+                    BaseTuningEntries = new List<DynTuningEntry>(db.Tuning.All());
+                    Tuning = BuildEffectiveTuning(out _appliedSoloTuningActive, out _appliedFriendshipMul, out _appliedSkillMul, out _appliedRemoveSoloPenalty);
                 }
                 Realestate = realestate.GetByShard(LotPersist.shard_id);
                 GenerateTerrain();
@@ -1078,6 +1232,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
             ResyncTime();
 
+            Tuning = BuildEffectiveTuning(out _appliedSoloTuningActive, out _appliedFriendshipMul, out _appliedSkillMul, out _appliedRemoveSoloPenalty);
             if (Lot.Tuning == null || (Lot.Tuning.GetTuning("forcedTuning", 0, 0) ?? 0f) == 0f)
             {
                 Lot.ForwardCommand(new VMNetTuningCmd()
@@ -1216,7 +1371,8 @@ namespace FSO.Server.Servers.Lot.Domain
 
         public void UpdateTuning(IEnumerable<DynTuningEntry> tuning)
         {
-            Tuning = new DynamicTuning(tuning);
+            BaseTuningEntries = new List<DynTuningEntry>(tuning);
+            Tuning = BuildEffectiveTuning(out _appliedSoloTuningActive, out _appliedFriendshipMul, out _appliedSkillMul, out _appliedRemoveSoloPenalty);
             if (Lot == null || JobLot) return;
             if (Lot.Tuning == null || (Lot.Tuning.GetTuning("forcedTuning", 0, 0) ?? 0f) == 0f)
             {
@@ -1229,8 +1385,22 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private void ResyncTime()
         {
-            var time = DateTime.UtcNow;
-            var tsoTime = TSOTime.FromUTC(time);
+            Tuple<int, int, int> tsoTime;
+            if (SoloUnifiedClockEnabled && ClientCount <= 1)
+            {
+                var state = SoloOfflineClock.GetFullState();
+                tsoTime = new Tuple<int, int, int>(state.Hours, state.Minutes, state.Seconds);
+                if (Lot?.Context?.Clock != null)
+                {
+                    Lot.Context.Clock.DayOfMonth = state.DayOfMonth;
+                    Lot.Context.Clock.Month = state.Month;
+                    Lot.Context.Clock.Year = state.Year;
+                }
+            }
+            else
+            {
+                tsoTime = TSOTime.FromUTC(DateTime.UtcNow);
+            }
 
             Lot.ForwardCommand(new VMNetSetTimeCmd()
             {
@@ -1363,9 +1533,11 @@ namespace FSO.Server.Servers.Lot.Domain
                 const long LOT_SAVE_PERIOD_MS = 10 * 60 * 1000;
                 const long AVATAR_SAVE_PERIOD_MS = 60 * 1000;
                 const long KEEP_ALIVE_PERIOD_MS = 3 * 1000;
+                const long SOLO_CLOCK_SAVE_PERIOD_MS = 30 * 1000;
                 long nextLotSaveMs = LOT_SAVE_PERIOD_MS;
                 long nextAvatarSaveMs = AVATAR_SAVE_PERIOD_MS;
                 long nextKeepAliveMs = KEEP_ALIVE_PERIOD_MS;
+                long nextSoloClockSaveMs = SOLO_CLOCK_SAVE_PERIOD_MS;
                 List<VMAvatar> soloPreTickAvatars = new List<VMAvatar>();
 
                 while (true)
@@ -1627,6 +1799,20 @@ namespace FSO.Server.Servers.Lot.Domain
                     }
 
                     NpcManager?.Tick(Lot, ClientCount, IsSpectatorMode, simTicksAdvanced);
+
+                    if (soloOffline && SoloUnifiedClockEnabled && ClientCount == 1 && Lot.SpeedMultiplier > 0 && simTicksAdvanced > 0)
+                    {
+                        var clk = Lot.Context?.Clock;
+                        if (clk != null)
+                        {
+                            SoloOfflineClock.UpdateFromLot(clk.Hours, clk.Minutes, clk.Seconds, clk.DayOfMonth, clk.Month, clk.Year);
+                        }
+                        if (nowMs >= nextSoloClockSaveMs)
+                        {
+                            SoloOfflineClock.Save();
+                            nextSoloClockSaveMs = nowMs + SOLO_CLOCK_SAVE_PERIOD_MS;
+                        }
+                    }
 
                     Queue<Action> lotActions = null;
                     lock (LotThreadActions) {
@@ -2140,12 +2326,20 @@ namespace FSO.Server.Servers.Lot.Domain
             lock (FreeRoamLeaving) FreeRoamLeaving.Remove(session.AvatarId);
             using (var da = DAFactory.Get())
             {
+                bool wasEmpty = (ClientCount == 0);
                 ClientCount++;
-                UpdateSoloOfflineState();
                 int newClientCountJoin = ClientCount;
                 lock (LotThreadActions)
                 {
-                    LotThreadActions.Enqueue(() => NpcManager?.OnHumanCountChanged(Lot, newClientCountJoin));
+                    LotThreadActions.Enqueue(() =>
+                    {
+                        UpdateSoloOfflineState();
+                        if (wasEmpty && newClientCountJoin == 1 && SoloUnifiedClockEnabled)
+                        {
+                            ResyncTime();
+                        }
+                        NpcManager?.OnHumanCountChanged(Lot, newClientCountJoin);
+                    });
                 }
                 var avatar = da.Avatars.Get(session.AvatarId);
                 var rels = da.Relationships.GetOutgoing(session.AvatarId);
@@ -2655,6 +2849,11 @@ namespace FSO.Server.Servers.Lot.Domain
             SurroundConnection?.Dispose();
             SurroundConnection = null;
 
+            if (IsSoloOffline && SoloUnifiedClockEnabled)
+            {
+                SoloOfflineClock.Save(force: true);
+            }
+
             Host.Shutdown();
         }
 
@@ -2671,11 +2870,27 @@ namespace FSO.Server.Servers.Lot.Domain
 
             VMDriver.DisconnectClient(session.AvatarId);
             ClientCount--;
-            UpdateSoloOfflineState();
             int newClientCountLeave = ClientCount;
             lock (LotThreadActions)
             {
-                LotThreadActions.Enqueue(() => NpcManager?.OnHumanCountChanged(Lot, newClientCountLeave));
+                LotThreadActions.Enqueue(() =>
+                {
+                    if (newClientCountLeave == 0 && SoloUnifiedClockEnabled)
+                    {
+                        var clk = Lot?.Context?.Clock;
+                        if (clk != null)
+                        {
+                            SoloOfflineClock.UpdateFromLot(clk.Hours, clk.Minutes, clk.Seconds, clk.DayOfMonth, clk.Month, clk.Year);
+                        }
+                        SoloOfflineClock.Save(force: true);
+                        if (Lot != null && Lot.SpeedMultiplier != 1)
+                        {
+                            Lot.ForwardCommand(new VMNetSetSpeedCmd { SpeedMultiplier = 1 });
+                        }
+                    }
+                    UpdateSoloOfflineState();
+                    NpcManager?.OnHumanCountChanged(Lot, newClientCountLeave);
+                });
             }
         }
 

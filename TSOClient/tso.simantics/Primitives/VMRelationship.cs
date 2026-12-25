@@ -134,8 +134,30 @@ namespace FSO.SimAntics.Primitives
             else if (operand.SetMode == 2)
             {
                 var value = VMMemory.GetVariable(context, operand.VarScope, operand.VarData);
-                relToTarg[operand.RelVar] += (short)(value * diffMultiplier);
-                relToTarg[operand.RelVar] = operand.FSONeverClamp ? relToTarg[operand.RelVar] : Math.Max((short)-100, Math.Min((short)100, relToTarg[operand.RelVar]));
+                float effectiveMul = diffMultiplier;
+                if (!ts1
+                    && value > 0
+                    && operand.RelVar <= 1
+                    && obj1 is VMAvatar
+                    && obj2 is VMAvatar
+                    && context.VM.TSOState.Flags.HasFlag(Model.TSOPlatform.VMTSOLotStateFlags.SoloOffline))
+                {
+                    float soloRelMul = context.VM.Tuning?.GetTuning(
+                        FSO.Common.SoloOfflineConfig.TUNING_TYPE_SOLO_OFFLINE,
+                        FSO.Common.SoloOfflineConfig.TUNING_TABLE_PACING,
+                        FSO.Common.SoloOfflineConfig.TUNING_INDEX_FRIENDSHIP_MUL) ?? 1f;
+                    if (soloRelMul > 1f)
+                        effectiveMul *= soloRelMul;
+                }
+
+                int delta = (int)(value * effectiveMul);
+                if (value > 0 && effectiveMul > 1f && delta < 1)
+                    delta = 1;
+
+                int nextVal = relToTarg[operand.RelVar] + delta;
+                relToTarg[operand.RelVar] = operand.FSONeverClamp
+                    ? (short)Math.Clamp(nextVal, short.MinValue, short.MaxValue)
+                    : (short)Math.Clamp(nextVal, -100, 100);
             }
 
             return VMPrimitiveExitCode.GOTO_TRUE;

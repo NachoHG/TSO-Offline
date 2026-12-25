@@ -678,8 +678,7 @@ namespace FSO.Client.UI.Screens
                     CityRenderer.SetTimeOfDay((vm.Context.Clock.Hours / 24.0) + (vm.Context.Clock.Minutes / 1440.0) + (vm.Context.Clock.Seconds / 86400.0));
                 else
                 {
-                    var time = DateTime.UtcNow;
-                    var tsoTime = TSOTime.FromUTC(time);
+                    var tsoTime = GetCurrentDisplayTsoTime();
                     CityRenderer.SetTimeOfDay((tsoTime.Item1 / 24.0) + (tsoTime.Item2 / 1440.0) + (tsoTime.Item3 / 86400.0));
                 }
             }
@@ -1192,6 +1191,19 @@ namespace FSO.Client.UI.Screens
             camera.InvalidateCamera(World.State);
         }
 
+        public Tuple<int, int, int> GetCurrentDisplayTsoTime()
+        {
+            var serverCfg = FSOFacade.Controller?.ActiveServerConfig;
+            if (serverCfg != null
+                && serverCfg.IsSoloOffline
+                && (serverCfg.SoloOffline?.EnableUnifiedOfflineClock ?? true)
+                && SoloOfflineClock.IsInitialized)
+            {
+                return SoloOfflineClock.GetTsoTime();
+            }
+            return TSOTime.FromUTC(DateTime.UtcNow);
+        }
+
         public void InitializeLot()
         {
             CleanupLastWorld(false);
@@ -1218,8 +1230,7 @@ namespace FSO.Client.UI.Screens
             LotControl = new UILotControl(vm, World, TransitionLotControl);
             this.AddAt(1, LotControl);
 
-            var time = DateTime.UtcNow;
-            var tsoTime = TSOTime.FromUTC(time);
+            var tsoTime = GetCurrentDisplayTsoTime();
 
             vm.Context.Clock.Hours = tsoTime.Item1;
             vm.Context.Clock.Minutes = tsoTime.Item2;

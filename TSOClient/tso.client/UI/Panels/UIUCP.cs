@@ -397,8 +397,9 @@ namespace FSO.Client.UI.Panels
 
         public override void Update(FSO.Common.Rendering.Framework.Model.UpdateState state)
         {
-            var time = DateTime.UtcNow;
-            var tsoTime = TSOTime.FromUTC(time);
+            var tsoTime = (Game is CoreGameScreen coreScreenTime)
+                ? coreScreenTime.GetCurrentDisplayTsoTime()
+                : TSOTime.FromUTC(DateTime.UtcNow);
             int min = tsoTime.Item2;
             int hour = tsoTime.Item1;
 
@@ -905,8 +906,9 @@ namespace FSO.Client.UI.Panels
             }
             else
             {
-                var time = DateTime.UtcNow;
-                var tsoTime = TSOTime.FromUTC(time);
+                var tsoTime = (Game is CoreGameScreen coreScreenTime)
+                    ? coreScreenTime.GetCurrentDisplayTsoTime()
+                    : TSOTime.FromUTC(DateTime.UtcNow);
                 return (tsoTime.Item1 / 24f) + (tsoTime.Item2 / 1440f) + (tsoTime.Item3 / 86400f);
             }
         }

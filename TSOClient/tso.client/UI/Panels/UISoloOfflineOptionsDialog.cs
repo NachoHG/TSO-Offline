@@ -17,18 +17,26 @@ namespace FSO.Client.UI.Panels
         private readonly UIButton NpcSocialInitCheck;
         private readonly UIButton AutoPauseCheck;
         private readonly UIButton LotOwnerNpcsCheck;
+        private readonly UIButton UnifiedClockCheck;
+        private readonly UIButton RemoveSoloSkillPenaltyCheck;
+        private readonly UIButton FriendshipSpeedButton;
+        private readonly UIButton SkillSpeedButton;
         private readonly UILabel NpcSocialInitLabel;
         private readonly UILabel LotOwnerNpcsLabel;
 
         public UISoloOfflineOptionsDialog() : base(UIDialogStyle.OK, true)
         {
-            SetSize(440, 282);
+            var events = FSOFacade.Controller?.ActiveServerConfig?.Events;
+            string eventsNote = BuildEventsNote(events);
+            bool hasEventsNote = !string.IsNullOrEmpty(eventsNote);
+
+            SetSize(470, hasEventsNote ? 464 : 424);
             Caption = "Opciones de Solo Offline";
 
             var subtitle = new UILabel
             {
                 Caption = "Se aplican al instante y se guardan automáticamente.",
-                Position = new Vector2(26, 46),
+                Position = new Vector2(26, 44),
             };
             subtitle.CaptionStyle = subtitle.CaptionStyle.Clone();
             subtitle.CaptionStyle.Size = 10;
@@ -38,38 +46,79 @@ namespace FSO.Client.UI.Panels
 
             (FreeWillCheck, _) = AddToggleRow(
                 checkboxTex,
-                76,
+                72,
                 "Libre albedrío de mi Sim",
                 "Tu Sim elegirá acciones automáticamente tras ~19 s inactivo (sin interrumpir órdenes manuales).",
                 () => ApplyToggle(c => c.EnablePlayerFreeWill = !c.EnablePlayerFreeWill));
 
             (NpcNeighborsCheck, _) = AddToggleRow(
                 checkboxTex,
-                108,
+                102,
                 "Vecinos NPC autónomos",
                 "Activa visitas de vecinos NPC. Si se desactiva dentro de un solar, los presentes se despiden y salen.",
                 () => ApplyToggle(c => c.EnableNpcNeighbors = !c.EnableNpcNeighbors));
 
             (NpcSocialInitCheck, NpcSocialInitLabel) = AddToggleRow(
                 checkboxTex,
-                140,
+                132,
                 "Iniciativa social de NPCs",
                 "Permite que los vecinos NPC inicien saludos y charlas amistosas por su cuenta.",
                 () => ApplyToggle(c => c.NpcAllowSocialInit = !c.NpcAllowSocialInit));
 
             (AutoPauseCheck, _) = AddToggleRow(
                 checkboxTex,
-                172,
+                162,
                 "Auto-pausa en Comprar/Construir",
                 "Pausa el tiempo automáticamente al abrir Comprar/Construir y lo reanuda al volver a Vivir.",
                 () => ApplyToggle(c => c.AutoPauseInBuyBuild = !c.AutoPauseInBuyBuild));
 
             (LotOwnerNpcsCheck, LotOwnerNpcsLabel) = AddToggleRow(
                 checkboxTex,
-                204,
+                192,
                 "Residentes reales en casas ajenas",
                 "Al visitar solares de otros propietarios, hace aparecer al dueño y compañeros de piso reales como residentes NPC.",
                 () => ApplyToggle(c => c.EnableLotOwnerNpcs = !c.EnableLotOwnerNpcs));
+
+            (UnifiedClockCheck, _) = AddToggleRow(
+                checkboxTex,
+                222,
+                "Reloj offline unificado",
+                "Sincroniza la hora entre solares, mapa de la ciudad y reinicios del juego. Se pausa en el mapa y al cerrar.",
+                () => ApplyToggle(c => c.EnableUnifiedOfflineClock = !c.EnableUnifiedOfflineClock));
+
+            (RemoveSoloSkillPenaltyCheck, _) = AddToggleRow(
+                checkboxTex,
+                252,
+                "Quitar penalización de habilidad en solitario",
+                "Aplica el bono de compañeros al subir habilidades en solitario (sin alterar los pagos de dinero ni events.json).",
+                () => ApplyToggle(c => c.RemoveSoloSkillPenalty = !c.RemoveSoloSkillPenalty));
+
+            FriendshipSpeedButton = AddCycleRow(
+                290,
+                "Velocidad de amistades",
+                "Multiplica solo las ganancias positivas de STR/LTR entre avatares (1x original TSO, 2x estilo Sims 1, 3x rápido).",
+                () => ApplyToggle(c => c.FriendshipGainMultiplier = (c.FriendshipGainMultiplier % 3) + 1));
+
+            SkillSpeedButton = AddCycleRow(
+                326,
+                "Velocidad de habilidades",
+                "Acelera el ritmo de aprendizaje vía DynamicTuning sin alterar los pagos de dinero (1x original, 2x estilo Sims 1, 3x rápido)."
+                    + (hasEventsNote ? " Se combina con la base de events.json." : ""),
+                () => ApplyToggle(c => c.SkillGainMultiplier = (c.SkillGainMultiplier % 3) + 1));
+
+            if (hasEventsNote)
+            {
+                var noteLabel = new UILabel
+                {
+                    Caption = eventsNote,
+                    Position = new Vector2(26, 366),
+                    Size = new Vector2(418, 34),
+                    Wrapped = true,
+                };
+                noteLabel.CaptionStyle = noteLabel.CaptionStyle.Clone();
+                noteLabel.CaptionStyle.Size = 9;
+                Add(noteLabel);
+            }
 
             OKButton.OnButtonClick += (btn) =>
             {
@@ -77,6 +126,21 @@ namespace FSO.Client.UI.Panels
             };
 
             RefreshState();
+        }
+
+        private static string BuildEventsNote(EventConfig? events)
+        {
+            if (!events.HasValue) return null;
+            var ev = events.Value;
+            bool hasSkillSpeed = (ev.skillSpeed ?? 1f) > 1.01f;
+            bool hasNoPenalty = (ev.singleplayerPenalty ?? 1f) < 0.99f;
+            if (!hasSkillSpeed && !hasNoPenalty) return null;
+
+            if (hasSkillSpeed && hasNoPenalty)
+                return $"Nota: events.json ya aplica una base de habilidades de {ev.skillSpeed.Value:0.#}x y sin penalización solo.";
+            if (hasSkillSpeed)
+                return $"Nota: events.json ya aplica una base de habilidades de {ev.skillSpeed.Value:0.#}x.";
+            return "Nota: events.json ya reduce o elimina la penalización de habilidad en solitario.";
         }
 
         private (UIButton check, UILabel label) AddToggleRow(
@@ -103,6 +167,32 @@ namespace FSO.Client.UI.Panels
             Add(label);
 
             return (check, label);
+        }
+
+        private UIButton AddCycleRow(
+            int rowY,
+            string caption,
+            string tooltip,
+            Action onCycle)
+        {
+            var label = new UILabel
+            {
+                Caption = caption,
+                Position = new Vector2(28, rowY + 3),
+                Tooltip = tooltip,
+            };
+            Add(label);
+
+            var button = new UIButton()
+            {
+                Position = new Vector2(370, rowY - 2),
+                Width = 68,
+                Tooltip = tooltip,
+            };
+            button.OnButtonClick += (btn) => onCycle();
+            Add(button);
+
+            return button;
         }
 
         private static SoloOfflineConfig GetActiveSoloConfig()
@@ -142,6 +232,10 @@ namespace FSO.Client.UI.Panels
             NpcSocialInitCheck.Selected = cfg.NpcAllowSocialInit;
             AutoPauseCheck.Selected = cfg.AutoPauseInBuyBuild;
             LotOwnerNpcsCheck.Selected = cfg.EnableLotOwnerNpcs;
+            UnifiedClockCheck.Selected = cfg.EnableUnifiedOfflineClock;
+            RemoveSoloSkillPenaltyCheck.Selected = cfg.RemoveSoloSkillPenalty;
+            FriendshipSpeedButton.Caption = $"{SoloOfflineConfig.ClampPacingMultiplier(cfg.FriendshipGainMultiplier)}x";
+            SkillSpeedButton.Caption = $"{SoloOfflineConfig.ClampPacingMultiplier(cfg.SkillGainMultiplier)}x";
 
             float subNpcOpacity = cfg.EnableNpcNeighbors ? 1.0f : 0.55f;
             NpcSocialInitCheck.Opacity = subNpcOpacity;

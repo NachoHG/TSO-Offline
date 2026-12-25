@@ -9,6 +9,17 @@ namespace FSO.Common
     /// </summary>
     public class SoloOfflineConfig
     {
+        public const string TUNING_TYPE_SOLO_OFFLINE = "solo_offline";
+        public const int TUNING_TABLE_PACING = 0;
+        public const int TUNING_INDEX_FRIENDSHIP_MUL = 0;
+
+        public static int ClampPacingMultiplier(int value)
+        {
+            if (value <= 1) return 1;
+            if (value >= 3) return 3;
+            return 2;
+        }
+
         [JsonProperty("enabled")]
         public bool Enabled { get; set; } = true;
 
@@ -23,6 +34,10 @@ namespace FSO.Common
         private volatile bool _npcAllowSocialInit = true;
         private volatile bool _enablePlayerFreeWill = false;
         private volatile bool _enableLotOwnerNpcs = true;
+        private volatile bool _enableUnifiedOfflineClock = true;
+        private volatile int _friendshipGainMultiplier = 2;
+        private volatile int _skillGainMultiplier = 2;
+        private volatile bool _removeSoloSkillPenalty = true;
 
         [JsonProperty("autoPauseInBuyBuild")]
         public bool AutoPauseInBuyBuild
@@ -71,6 +86,34 @@ namespace FSO.Common
             set => _enableLotOwnerNpcs = value;
         }
 
+        [JsonProperty("enableUnifiedOfflineClock")]
+        public bool EnableUnifiedOfflineClock
+        {
+            get => _enableUnifiedOfflineClock;
+            set => _enableUnifiedOfflineClock = value;
+        }
+
+        [JsonProperty("friendshipGainMultiplier")]
+        public int FriendshipGainMultiplier
+        {
+            get => _friendshipGainMultiplier;
+            set => _friendshipGainMultiplier = ClampPacingMultiplier(value);
+        }
+
+        [JsonProperty("skillGainMultiplier")]
+        public int SkillGainMultiplier
+        {
+            get => _skillGainMultiplier;
+            set => _skillGainMultiplier = ClampPacingMultiplier(value);
+        }
+
+        [JsonProperty("removeSoloSkillPenalty")]
+        public bool RemoveSoloSkillPenalty
+        {
+            get => _removeSoloSkillPenalty;
+            set => _removeSoloSkillPenalty = value;
+        }
+
         public SoloOfflineConfig Clone()
         {
             return new SoloOfflineConfig
@@ -87,6 +130,10 @@ namespace FSO.Common
                 NpcAllowSocialInit = NpcAllowSocialInit,
                 EnablePlayerFreeWill = EnablePlayerFreeWill,
                 EnableLotOwnerNpcs = EnableLotOwnerNpcs,
+                EnableUnifiedOfflineClock = EnableUnifiedOfflineClock,
+                FriendshipGainMultiplier = FriendshipGainMultiplier,
+                SkillGainMultiplier = SkillGainMultiplier,
+                RemoveSoloSkillPenalty = RemoveSoloSkillPenalty,
             };
         }
     }

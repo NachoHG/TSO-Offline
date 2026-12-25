@@ -83,6 +83,8 @@ namespace FSO.Server.Embedded
                     {
                         if (ServerThread.Join(10))
                         {
+                            if (Config?.IsSoloOffline == true)
+                                FSO.Common.Utils.SoloOfflineClock.SaveAndReset();
                             DisposeResources();
                             return true;
                         }
@@ -92,6 +94,8 @@ namespace FSO.Server.Embedded
                         ShutdownAction();
                         ShutdownAction = null;
                         ServerThread.Join();
+                        if (Config?.IsSoloOffline == true)
+                            FSO.Common.Utils.SoloOfflineClock.SaveAndReset();
                         DisposeResources();
                         return true;
                     }

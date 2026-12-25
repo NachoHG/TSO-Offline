@@ -122,6 +122,11 @@ namespace FSO.Server
 
                             Kernel.Get<IGluonHostPool>().Stop();
 
+                            if (Config.Archive?.IsSoloOffline == true)
+                            {
+                                SoloOfflineClock.SaveAndReset();
+                            }
+
                             return 2;
                         }
                     }
@@ -154,6 +159,20 @@ namespace FSO.Server
                 catch (Exception e)
                 {
                     LOG.Warn($"Unable to schedule events - may be in an incomplete state.", e);
+                }
+            }
+
+            if (Config.Archive != null && Config.Archive.IsSoloOffline && !string.IsNullOrWhiteSpace(Config.Archive.ArchiveDataDirectory))
+            {
+                try
+                {
+                    SoloOfflineClock.Initialize(Config.Archive.ArchiveDataDirectory);
+                    var clkState = SoloOfflineClock.GetFullState();
+                    LOG.Info($"SoloOfflineClock initialized at {clkState.Hours:00}:{clkState.Minutes:00}:{clkState.Seconds:00} (day {clkState.DayOfMonth}/{clkState.Month}/{clkState.Year})");
+                }
+                catch (Exception e)
+                {
+                    LOG.Warn($"Unable to initialize SoloOfflineClock.", e);
                 }
             }
 
