@@ -589,6 +589,8 @@ namespace FSO.Server.Servers.Lot.Domain
                     continue;
                 if (HasPendingIncomingSocial(target))
                     continue;
+                if (target.GetPersonData(VMPersonDataVariable.SocialTargetID) != 0)
+                    continue;
 
                 if (_socialPairCooldownUntilTick.TryGetValue((npc.PersistID, target.PersistID), out long pairCd))
                 {
@@ -606,8 +608,6 @@ namespace FSO.Server.Servers.Lot.Domain
                 else
                 {
                     if (ctx.LeavingNpcIds != null && ctx.LeavingNpcIds.Contains(target.PersistID))
-                        continue;
-                    if (target.GetPersonData(VMPersonDataVariable.SocialTargetID) != 0)
                         continue;
                     if (!IsAvatarIdle(target))
                         continue;
@@ -1501,6 +1501,66 @@ namespace FSO.Server.Servers.Lot.Domain
                 return true;
 
             return objDef != null && (objDef.FunctionFlags & 32) != 0 && objDef.RatingHygiene >= 4;
+        }
+
+        public static bool IsToiletObject(VMEntity obj)
+        {
+            if (obj == null) return false;
+            var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
+            if (objDef != null && objDef.RatingBladder > 0)
+                return true;
+
+            string text = GetObjectSearchText(obj);
+            return text.Contains("toilet") || text.Contains("urinal") || text.Contains("commode") || text.Contains("potty");
+        }
+
+        public static bool IsCriticalPrivateHumanAction(VMAvatar human)
+        {
+            if (human == null || human.Dead || human.KillTimeout != -1 || human.Thread == null)
+                return true;
+
+            if (human.GetMotiveData(VMMotive.SleepState) > 0)
+                return true;
+
+            if (human.GetMotiveData(VMMotive.Bladder) < -30
+                || human.GetMotiveData(VMMotive.Hygiene) < -30
+                || human.GetMotiveData(VMMotive.Energy) < -45)
+                return true;
+
+            if (human.Thread.EODConnection != null || human.Thread.BlockingState != null)
+                return true;
+
+            if (HasPendingIncomingSocial(human))
+                return true;
+
+            if (human.GetPersonData(VMPersonDataVariable.SocialTargetID) != 0)
+                return true;
+
+            var active = human.Thread.ActiveAction;
+            if (active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle)
+            {
+                if (active.Callee is VMAvatar)
+                    return true;
+
+                if (active.Callee != null
+                    && (IsBedObject(active.Callee) || IsShowerOrBathtub(active.Callee) || IsToiletObject(active.Callee)))
+                    return true;
+
+                string norm = NormalizeInteractionName(active.Name);
+                if (norm.Contains("sleep")
+                    || norm.Contains("nap")
+                    || norm.Contains("shower")
+                    || norm.Contains("bath")
+                    || norm.Contains("bathe")
+                    || norm.Contains("toilet")
+                    || norm.Contains("wash hands")
+                    || norm.Contains("brush teeth")
+                    || norm.Contains("freshen")
+                    || (norm.Contains("wash") && !norm.Contains("dish")))
+                    return true;
+            }
+
+            return false;
         }
 
         private static bool AdvertisesPositiveMotive(TTABInteraction entry, VMMotive motive)

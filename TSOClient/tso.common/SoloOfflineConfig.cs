@@ -18,11 +18,24 @@ namespace FSO.Common
         [JsonProperty("disableMultiplayerTimeouts")]
         public bool DisableMultiplayerTimeouts { get; set; } = true;
 
+        private volatile bool _autoPauseInBuyBuild = true;
+        private volatile bool _enableNpcNeighbors = true;
+        private volatile bool _npcAllowSocialInit = true;
+        private volatile bool _enablePlayerFreeWill = false;
+
         [JsonProperty("autoPauseInBuyBuild")]
-        public bool AutoPauseInBuyBuild { get; set; } = true;
+        public bool AutoPauseInBuyBuild
+        {
+            get => _autoPauseInBuyBuild;
+            set => _autoPauseInBuyBuild = value;
+        }
 
         [JsonProperty("enableNpcNeighbors")]
-        public bool EnableNpcNeighbors { get; set; } = true;
+        public bool EnableNpcNeighbors
+        {
+            get => _enableNpcNeighbors;
+            set => _enableNpcNeighbors = value;
+        }
 
         [JsonProperty("npcCatalogSize")]
         public int NpcCatalogSize { get; set; } = 8;
@@ -37,10 +50,18 @@ namespace FSO.Common
         public int NpcVisitDurationMinutes { get; set; } = 240;
 
         [JsonProperty("npcAllowSocialInit")]
-        public bool NpcAllowSocialInit { get; set; } = true;
+        public bool NpcAllowSocialInit
+        {
+            get => _npcAllowSocialInit;
+            set => _npcAllowSocialInit = value;
+        }
 
         [JsonProperty("enablePlayerFreeWill")]
-        public bool EnablePlayerFreeWill { get; set; } = true;
+        public bool EnablePlayerFreeWill
+        {
+            get => _enablePlayerFreeWill;
+            set => _enablePlayerFreeWill = value;
+        }
 
         public SoloOfflineConfig Clone()
         {

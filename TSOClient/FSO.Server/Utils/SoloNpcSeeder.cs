@@ -16,6 +16,7 @@ namespace FSO.Server.Utils
     public static class SoloNpcSeeder
     {
         private static readonly Logger LOG = LogManager.GetCurrentClassLogger();
+        private static readonly object SeedLock = new();
 
         public const string SYSTEM_USER_CLIENT_HASH = "__solo_npc_neighbors";
         public const string SYSTEM_USER_DISPLAY_NAME = "Solo Offline Neighbors";
@@ -106,6 +107,8 @@ namespace FSO.Server.Utils
             if (targetCount <= 0)
                 return null;
 
+            lock (SeedLock)
+            {
             using var da = daFactory.Get();
             var sysUser = da.ArchiveUsers.GetByClientHash(SYSTEM_USER_CLIENT_HASH);
             if (sysUser == null)
@@ -276,6 +279,7 @@ namespace FSO.Server.Utils
             }
 
             return sysUser.user_id;
+            }
         }
 
         private static List<ulong> LoadCollectionOutfitIds(Content.Content content, string collectionName)

@@ -31,9 +31,10 @@ namespace FSO.Server.Servers.Lot.Domain
         private const long JOIN_GRACE_TICKS = 30 * 5;
         private const long HUMAN_RECENT_OBJ_PROTECT_TICKS = 30 * 45;
         private const long HUMAN_IDLE_BEFORE_SOCIAL_TICKS = 30 * 5;
-        private const long PLAYER_FREE_WILL_IDLE_SIM_TICKS = 30 * 10;
-        private const double PLAYER_FREE_WILL_MIN_REAL_SECONDS = 3.0;
+        private const long PLAYER_FREE_WILL_IDLE_SIM_TICKS = 30 * 19;
+        private const double PLAYER_FREE_WILL_MIN_REAL_SECONDS = 4.0;
         private const long PLAYER_FREE_WILL_COOLDOWN_TICKS = 30 * 10;
+        private const long PLAYER_FREE_WILL_PENDING_TICKS = 45;
         private const long RECENTLY_DEPARTED_COOLDOWN_TICKS = 30 * 180;
         private const long PENDING_TARGET_HOLD_TICKS = 45;
         private const double BRAIN_EVAL_MIN_REAL_MS = 300.0;
@@ -80,6 +81,11 @@ namespace FSO.Server.Servers.Lot.Domain
         private long _humanIdleSinceSimTick = -1;
         private long _humanIdleSinceRealTs;
         private long _lastPlayerFreeWillDecisionSimTick;
+        private short _pendingFreeWillCalleeId;
+        private short _pendingFreeWillLeaderId;
+        private long _pendingFreeWillUntilSimTick;
+        private ushort _activeFreeWillActionUid;
+        private bool _wasNpcNeighborsEnabled;
         private int _roundRobinIndex;
         private uint? _cachedSystemUserId;
         private bool _loggedQuietHours;
@@ -108,6 +114,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _buildStateFromDb = buildStateFromDb;
             _saveAvatars = saveAvatars;
             _enqueueLotAction = enqueueLotAction;
+            _wasNpcNeighborsEnabled = IsNpcNeighborsEnabled();
         }
 
         public bool IsNpc(uint persistId)
@@ -130,7 +137,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private bool IsPlayerFreeWillEnabled()
         {
             return (_config.Archive?.IsSoloOffline ?? false)
-                && (_config.Archive?.SoloOffline?.EnablePlayerFreeWill ?? true);
+                && (_config.Archive?.SoloOffline?.EnablePlayerFreeWill ?? false);
         }
 
         private bool CanOperateOnLot(int humanClientCount, bool isSpectatorMode)
@@ -238,17 +245,43 @@ namespace FSO.Server.Servers.Lot.Domain
                     var fwCmd = _brain.DecidePlayerFreeWillAction(lot, humanAvatar, fwCtx, out string fwSummary);
                     if (fwCmd != null)
                     {
+                        if (fwCmd is VMNetInteractionCmd fwIcmd)
+                        {
+                            _pendingFreeWillCalleeId = fwIcmd.CalleeID;
+                            _pendingFreeWillLeaderId = ResolveLeaderId(lot.GetObjectById(fwIcmd.CalleeID));
+                            _pendingFreeWillUntilSimTick = _simTicksElapsed + PLAYER_FREE_WILL_PENDING_TICKS;
+                            _activeFreeWillActionUid = 0;
+                        }
                         LOG.Info("Player FreeWill '{0}' (id={1}) decision: {2}", humanAvatar.Name, humanAvatar.PersistID, fwSummary);
                         lot.ForwardCommand(fwCmd);
                     }
                 }
             }
+            else if (!playerFreeWillEnabled)
+            {
+                _pendingFreeWillUntilSimTick = 0;
+            }
 
             if (!npcNeighborsEnabled)
             {
+                if (_wasNpcNeighborsEnabled)
+                {
+                    LOG.Info("SoloOffline: EnableNpcNeighbors disabled on lot {0}; requesting active NPCs to leave.", _context.DbId);
+                    _wasNpcNeighborsEnabled = false;
+                }
                 if (_activeNpcs.Count > 0)
+                {
                     RequestAllLeave(lot);
+                    ReconcileDepartedNpcs(lot);
+                }
                 return;
+            }
+            else if (!_wasNpcNeighborsEnabled)
+            {
+                _wasNpcNeighborsEnabled = true;
+                _loggedQuietHours = false;
+                _nextSpawnSimTick = _simTicksElapsed + FIRST_SPAWN_DELAY_TICKS;
+                LOG.Info("SoloOffline: EnableNpcNeighbors enabled on lot {0}; scheduling NPC arrivals.", _context.DbId);
             }
 
             bool residentialQuietHours = isResidential && IsResidentialQuietHours(currentHour);
@@ -257,20 +290,14 @@ namespace FSO.Server.Servers.Lot.Domain
             // Reconcile active records against live VM avatars.
             if (_activeNpcs.Count > 0)
             {
-                List<uint> departed = null;
+                ReconcileDepartedNpcs(lot);
+
                 foreach (var kvp in _activeNpcs)
                 {
                     var rec = kvp.Value;
                     var ava = lot.GetAvatarByPersist(kvp.Key);
                     if (ava == null)
-                    {
-                        if (_simTicksElapsed >= rec.GraceUntilSimTick)
-                        {
-                            departed ??= new List<uint>();
-                            departed.Add(kvp.Key);
-                        }
                         continue;
-                    }
 
                     if (!rec.LeaveRequested && ava.KillTimeout == -1)
                     {
@@ -310,17 +337,6 @@ namespace FSO.Server.Servers.Lot.Domain
                             int dwell = _rng.Next(minDwell, maxDwell + 1);
                             rec.NextDecisionSimTick = Math.Max(rec.NextDecisionSimTick, _simTicksElapsed + dwell);
                         }
-                    }
-                }
-
-                if (departed != null)
-                {
-                    for (int i = 0; i < departed.Count; i++)
-                    {
-                        uint pid = departed[i];
-                        _activeNpcs.Remove(pid);
-                        _recentlyDepartedUntilTick[pid] = _simTicksElapsed + RECENTLY_DEPARTED_COOLDOWN_TICKS;
-                        _brain.ClearForNpc(pid);
                     }
                 }
             }
@@ -385,7 +401,12 @@ namespace FSO.Server.Servers.Lot.Domain
             if (npcIds.Count == 0) return;
 
             bool allowSocialInit = _config.Archive?.SoloOffline?.NpcAllowSocialInit ?? true;
-            bool humanEligibleForSocial = _humanIdleSinceSimTick >= 0 && (_simTicksElapsed - _humanIdleSinceSimTick) >= HUMAN_IDLE_BEFORE_SOCIAL_TICKS;
+            bool humanIdleReady = _humanIdleSinceSimTick >= 0
+                && (_simTicksElapsed - _humanIdleSinceSimTick) >= HUMAN_IDLE_BEFORE_SOCIAL_TICKS;
+            bool humanOnSafeFreeWill = _activeFreeWillActionUid != 0
+                && humanAvatar != null
+                && !NpcAutonomyBrain.IsCriticalPrivateHumanAction(humanAvatar);
+            bool humanEligibleForSocial = humanIdleReady || humanOnSafeFreeWill;
             HashSet<short> protectedHumanObjIds = null;
             Dictionary<short, int> npcObjUsageCounts = null;
             HashSet<uint> leavingNpcIds = null;
@@ -472,7 +493,60 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 _humanIdleSinceSimTick = -1;
                 _humanIdleSinceRealTs = 0;
+                _activeFreeWillActionUid = 0;
+                _pendingFreeWillUntilSimTick = 0;
                 return null;
+            }
+
+            if (_pendingFreeWillUntilSimTick > 0 && _simTicksElapsed > _pendingFreeWillUntilSimTick)
+            {
+                _pendingFreeWillUntilSimTick = 0;
+            }
+
+            int nonIdleCount = 0;
+            FSO.SimAntics.Engine.VMQueuedAction soleAction = null;
+            var queue = human.Thread.Queue;
+            for (int i = 0; i < queue.Count; i++)
+            {
+                var q = queue[i];
+                if (q == null) continue;
+                if (q.Mode == FSO.SimAntics.Engine.VMQueueMode.Idle || q.Priority <= (short)FSO.SimAntics.Engine.VMQueuePriority.Idle)
+                    continue;
+                nonIdleCount++;
+                soleAction = q;
+                if (nonIdleCount > 1) break;
+            }
+
+            if (nonIdleCount == 0)
+            {
+                _activeFreeWillActionUid = 0;
+            }
+            else if (nonIdleCount > 1)
+            {
+                _activeFreeWillActionUid = 0;
+                _pendingFreeWillUntilSimTick = 0;
+            }
+            else
+            {
+                if (_pendingFreeWillUntilSimTick > 0)
+                {
+                    if (soleAction.Callee != null
+                        && (soleAction.Callee.ObjectID == _pendingFreeWillCalleeId
+                            || (_pendingFreeWillLeaderId != 0 && ResolveLeaderId(soleAction.Callee) == _pendingFreeWillLeaderId)))
+                    {
+                        _activeFreeWillActionUid = soleAction.UID;
+                        _pendingFreeWillUntilSimTick = 0;
+                    }
+                    else
+                    {
+                        _activeFreeWillActionUid = 0;
+                        _pendingFreeWillUntilSimTick = 0;
+                    }
+                }
+                else if (_activeFreeWillActionUid != 0 && soleAction.UID != _activeFreeWillActionUid)
+                {
+                    _activeFreeWillActionUid = 0;
+                }
             }
 
             var active = human.Thread.ActiveAction;
@@ -652,7 +726,14 @@ namespace FSO.Server.Servers.Lot.Domain
                         return;
 
                     if (!_cachedSystemUserId.HasValue)
+                    {
                         _cachedSystemUserId = SoloNpcSeeder.GetSystemUserId(da);
+                        if (!_cachedSystemUserId.HasValue && _config.Archive != null && _lotPersist != null)
+                        {
+                            _cachedSystemUserId = SoloNpcSeeder.EnsureSeeded(
+                                _daFactory, FSO.Content.Content.Get(), _lotPersist.shard_id, _config.Archive);
+                        }
+                    }
 
                     if (!_cachedSystemUserId.HasValue)
                         return;
@@ -798,6 +879,31 @@ namespace FSO.Server.Servers.Lot.Domain
             motives[(int)VMMotive.Hunger] = (short)rng.Next(50, 66);
         }
 
+        private void ReconcileDepartedNpcs(VM lot)
+        {
+            List<uint> departed = null;
+            foreach (var kvp in _activeNpcs)
+            {
+                var rec = kvp.Value;
+                if (lot.GetAvatarByPersist(kvp.Key) == null && _simTicksElapsed >= rec.GraceUntilSimTick)
+                {
+                    departed ??= new List<uint>();
+                    departed.Add(kvp.Key);
+                }
+            }
+
+            if (departed != null)
+            {
+                for (int i = 0; i < departed.Count; i++)
+                {
+                    uint pid = departed[i];
+                    _activeNpcs.Remove(pid);
+                    _recentlyDepartedUntilTick[pid] = _simTicksElapsed + RECENTLY_DEPARTED_COOLDOWN_TICKS;
+                    _brain.ClearForNpc(pid);
+                }
+            }
+        }
+
         public void OnHumanCountChanged(VM lot, int humanClientCount)
         {
             if (lot != null && humanClientCount != 1)
@@ -832,6 +938,10 @@ namespace FSO.Server.Servers.Lot.Domain
             _recentlyDepartedUntilTick.Clear();
             _humanIdleSinceSimTick = -1;
             _humanIdleSinceRealTs = 0;
+            _pendingFreeWillCalleeId = 0;
+            _pendingFreeWillLeaderId = 0;
+            _pendingFreeWillUntilSimTick = 0;
+            _activeFreeWillActionUid = 0;
             _lastPlayerFreeWillDecisionSimTick = _simTicksElapsed;
             _loggedQuietHours = false;
             _brain.ClearAll();
@@ -859,6 +969,10 @@ namespace FSO.Server.Servers.Lot.Domain
             _recentlyDepartedUntilTick.Clear();
             _humanIdleSinceSimTick = -1;
             _humanIdleSinceRealTs = 0;
+            _pendingFreeWillCalleeId = 0;
+            _pendingFreeWillLeaderId = 0;
+            _pendingFreeWillUntilSimTick = 0;
+            _activeFreeWillActionUid = 0;
             _loggedQuietHours = false;
             _brain.ClearAll();
 

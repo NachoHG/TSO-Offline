@@ -29,6 +29,7 @@ namespace FSO.Client.UI.Panels
         public UIButton ProfanityButton { get; set; }
         public UIButton SelectSimButton { get; set; }
         public UIButton SoundButton { get; set; }
+        public UIButton SoloOfflineButton { get; private set; }
 
         public Texture2D BackgroundGameImage { get; set; }
         public Texture2D DividerImage { get; set; }
@@ -57,7 +58,32 @@ namespace FSO.Client.UI.Panels
             ProfanityButton.OnButtonClick += new ButtonClickDelegate(ProfanityButton_OnButtonClick);
             SoundButton.OnButtonClick += new ButtonClickDelegate(SoundButton_OnButtonClick);
 
+            if (IsSoloOfflineActive())
+            {
+                SoloOfflineButton = new UIButton
+                {
+                    X = 167,
+                    Y = 67,
+                    Width = 54,
+                    Caption = "Solo",
+                    Tooltip = "Opciones de Solo Offline",
+                };
+                SoloOfflineButton.OnButtonClick += SoloOfflineButton_OnButtonClick;
+                this.Add(SoloOfflineButton);
+            }
+
             CurrentPanel = -1;
+        }
+
+        private static bool IsSoloOfflineActive()
+        {
+            var screen = (GameFacade.Screens.CurrentUIScreen as CoreGameScreen)
+                ?? (UIScreen.Current as CoreGameScreen);
+            var controller = screen?.FindController<Controllers.CoreGameScreenController>();
+            if (controller == null) return false;
+            if (controller.Mode != Regulators.CityConnectionMode.ARCHIVE) return false;
+            if (!controller.ArchiveConfig.HasFlag(ArchiveConfigFlags.SoloOffline)) return false;
+            return FSOFacade.Controller?.ActiveServerConfig?.IsSoloOffline == true;
         }
 
         public void SetPanel(int newPanel)
@@ -65,6 +91,7 @@ namespace FSO.Client.UI.Panels
             GraphicsButton.Selected = false;
             ProfanityButton.Selected = false;
             SoundButton.Selected = false;
+            if (SoloOfflineButton != null) SoloOfflineButton.Selected = false;
 
             if (CurrentPanel != -1) this.Remove(Panel);
             if (newPanel != CurrentPanel)
@@ -74,6 +101,7 @@ namespace FSO.Client.UI.Panels
                     case 0:
                         var dialog = new UIGraphicsOptionsDialog();
                         UIScreen.GlobalShowDialog(dialog, true);
+                        Panel = null;
                         break;
                     case 1:
                         Panel = new UIProfanityOptions();
@@ -82,6 +110,10 @@ namespace FSO.Client.UI.Panels
                     case 2:
                         Panel = new UISoundOptions();
                         SoundButton.Selected = true;
+                        break;
+                    case 3:
+                        UIScreen.GlobalShowDialog(new UISoloOfflineOptionsDialog(), true);
+                        Panel = null;
                         break;
                     default:
                         break;
@@ -121,6 +153,11 @@ namespace FSO.Client.UI.Panels
         private void SoundButton_OnButtonClick(UIElement button)
         {
             SetPanel(2);
+        }
+
+        private void SoloOfflineButton_OnButtonClick(UIElement button)
+        {
+            SetPanel(3);
         }
 
         private void SelectSimButton_OnButtonClick(UIElement button)
