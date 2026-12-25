@@ -1,0 +1,109 @@
+# CLAUDE.md — TSO-Offline (`FreeSO`, branch `dev-offline`)
+
+Technical context and architecture guide for auditing and continuing development on **TSO-Offline**. All paths and symbols reflect the actual repository state on `dev-offline`.
+
+## 1. Project Overview & Strict Rules
+
+- **Goal:** Adapt FreeSO's **Archive Mode** (local `EmbeddedServer` hosting `CityServer` + `LotServer` + `TaskServer` + SQLite `fsoarchive.db` on `127.0.0.1`) into a full single-player offline experience while keeping private multiplayer 100% intact and reversible.
+- **Master toggle:** `ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline` (`ArchiveConfiguration.IsSoloOffline`), paired with granular toggles in `SoloOfflineConfig` (persisted in `{UserDir}/archiveConfig.json`).
+  - Whenever `IsSoloOffline` is false OR a second real human joins a lot (`ClientCount > 1`), FreeSO reverts to its original multiplayer behavior (speed controls disabled, speed reset to `1x`, NPCs dismissed).
+- **Strict boundaries:**
+  1. Edit **ONLY** inside `C:\Proyectos\TSO-Offline\FreeSO` on branch `dev-offline` (`master` stays untouched at `2cf94cc76`).
+  2. **NEVER** modify `Simitone` (read-only reference sharing `FSO.SimAntics`) or `Archivos-Juego` (read-only original TSO assets).
+  3. **NEVER** modify binary `.iff` / `.otf` / BHAV files. All new mechanics are 100% C#.
+
+## 2. Exact Windows Build Commands
+
+Requires `.NET 9.0 SDK` only (no Visual Studio, Docker, or MySQL). Run from `C:\Proyectos\TSO-Offline\FreeSO`:
+
+```powershell
+dotnet build TSOClient/FSO.Windows/FSO.Windows.csproj -c Release --no-restore -m:1 --disable-build-servers
+dotnet build TSOClient/FSO.Server.Core/FSO.Server.Core.csproj -c Release --no-restore -m:1 --disable-build-servers
+```
+
+## 3. Key Files by Phase
+
+### Phase 0 — Architecture & Design Docs
+- `MAPA_ARQUITECTURA.md` (`15f140326`) — Full FreeSO vs Simitone architecture audit.
+- `DISENO_FASE2_NPCS.md` (`569f5c559`) — Technical design for autonomous persistent NPC neighbors.
+- `DISENO_FASE3_BALANCE_COOP.md` (`0edebd541`) — Technical design for unified clock, pacing balance, custom resident food interaction, and coop bots.
+
+### Phase 1A–1D — `SoloOffline` Config, Speed Controls (`|| / 1x / 2x / 3x`), Auto-Pause, 3x Pacing
+- `TSOClient/tso.common/ArchiveConfiguration.cs` — `ArchiveConfigFlags.SoloOffline` and `IsSoloOffline`.
+- `TSOClient/tso.common/SoloOfflineConfig.cs` — Volatile feature toggles, JSON serialization, `Clone()`.
+- `TSOClient/tso.simantics/Model/TSOPlatform/VMTSOLotState.cs` — `VMTSOLotStateFlags.SoloOffline`.
+- `TSOClient/tso.simantics/NetPlay/Model/Commands/VMNetSetSpeedCmd.cs` — Replicated speed command (`VMCommandType.SetSpeed = 52`, valid values `0 / 1 / 3 / 6` with `ULTRA_SPEED = 6`).
+- `TSOClient/tso.simantics/NetPlay/Model/VMNetCommand.cs` — Command registry (`CmdMap` & `VMCommandType`).
+- `TSOClient/tso.simantics/VM.cs`, `TSOClient/tso.simantics/NetPlay/VMNetDriver.cs`
+- `TSOClient/tso.simantics/NetPlay/Drivers/VMServerDriver.cs`, `TSOClient/tso.simantics/NetPlay/Drivers/VMClientDriver.cs`
+- `TSOClient/FSO.Server/Embedded/ArchiveConfigBuilder.cs`
+- `TSOClient/FSO.Server/Servers/Lot/Domain/LotContainer.cs` — `UpdateSoloOfflineState()`, 60 Hz `RunSoloSubSlice` pacing, WinMM 1 ms timer, real-time save/keepalive intervals.
+- `TSOClient/FSO.Server/Servers/Lot/LotServer.cs`, `TSOClient/FSO.Server/Framework/Aries/AbstractAriesServer.cs` — TCP `NoDelay`.
+- `TSOClient/tso.client/GameController.cs`, `TSOClient/tso.client/UI/Screens/CoreGameScreen.cs`, `TSOClient/tso.client/UI/Panels/UIUCP.cs`, `TSOClient/tso.client/UI/Panels/UILotControl.cs`
+- Sprites: `TSOClient/FSO.Content.TSO/Content/uigraphics/archive/archive_speed_pause.png`, `archive_speed_1x.png`, `archive_speed_2x.png`, `archive_speed_3x.png`.
+
+### Phase 2B–2E — Autonomous NPC Neighbors, Real Lot Residents, Player Free Will, Solo Options UI
+- `TSOClient/FSO.Server/Utils/SoloNpcSeeder.cs` — Seeds `__solo_npc_neighbors` system account and initial NPC pool in SQLite (`fsoarchive.db`).
+- `TSOClient/FSO.Server/Servers/Lot/Domain/LotNpcManager.cs` — Virtual server-side lifecycle for generic NPC visitors and real lot owners/roommates (plus optional player free will timer & `ResidentOutfitSnapshot`).
+- `TSOClient/FSO.Server/Servers/Lot/Domain/NpcAutonomyBrain.cs` — Two-tier autonomy evaluator (motive scoring + social/wander fallback), Group Meal priority for residents on shared lots, reactive social/dialog/EOD/stuck handling.
+- `TSOClient/tso.simantics/Model/TSOPlatform/VMTSOAvatarState.cs` — `VMTSOAvatarFlags.SoloOfflineNpc = 32`.
+- `TSOClient/tso.simantics/Primitives/VMGenericTSOCall.cs` — Incoming social handling support.
+- `TSOClient/FSO.Server/ToolRunServer.cs` — Invokes `SoloNpcSeeder` during `CommonInit()`.
+- `TSOClient/tso.client/UI/Panels/UISoloOfflineOptionsDialog.cs`, `TSOClient/tso.client/UI/Panels/UIOptions.cs`
+- Sprite: `TSOClient/FSO.Content.TSO/Content/uigraphics/archive/archive_solo_options.png`.
+
+### Phase 3A — Unified Offline Clock & Dynamic Friendship/Skill Pacing (`d4e97604e`)
+- `TSOClient/tso.common/Utils/SoloOfflineClock.cs` — Thread-safe persistent clock stored per archive at `{ArchiveDataDirectory}/solo_clock.json`.
+- `TSOClient/tso.common/SoloOfflineConfig.cs` — Added `EnableUnifiedOfflineClock`, `FriendshipGainMultiplier`, `SkillGainMultiplier`, `RemoveSoloSkillPenalty` + tuning constants.
+- `TSOClient/tso.simantics/Primitives/VMRelationship.cs` — Applies `solo_offline` tuning multiplier strictly to positive STR/LTR avatar-to-avatar gains (`SetMode == 2`, `value > 0`, `RelVar <= 1`).
+- `TSOClient/FSO.Server/Embedded/EmbeddedServer.cs`, `TSOClient/FSO.Server/ToolRunServer.cs` — Initializes and saves/resets `SoloOfflineClock`.
+- `TSOClient/FSO.Server/Servers/Lot/Domain/LotContainer.cs` — `BuildEffectiveTuning()` in-memory overlay pushed via `VMNetTuningCmd`, `ResyncTime()` reading `SoloOfflineClock`, atomic save & speed reset on `AvatarLeave` when `ClientCount == 0`.
+- `TSOClient/tso.client/UI/Panels/UIUCP.cs`, `TSOClient/tso.client/UI/Screens/CoreGameScreen.cs` — HUD clock, City Map lighting, and pre-sync lot clock read `SoloOfflineClock` when enabled.
+- `TSOClient/tso.client/UI/Panels/UISoloOfflineOptionsDialog.cs` — Live toggles and `1x / 2x / 3x` cycle buttons for friendship/skill pacing + `events.json` notice.
+
+### Phase 3B — Planned / In Progress
+- `"Pedir comida (Group Meal)"` interaction (`VMNetAskResidentFoodCmd`, `VMCommandType = 53`, `CustomAction` on `VMPieMenuInteraction` / `UIPieMenuItem`).
+- Automatic lot maintenance by real residents (`EnableResidentLotMaintenance`: native `Hire Repairman` / `Hire Maid` / `Hire Gardener` phone calls + direct fallbacks).
+
+## 4. Critical Invariants & Solved Pitfalls (DO NOT BREAK)
+
+1. **`VMTSOAvatarFlags.SoloOfflineNpc` (`32`) vs `ClientCount`:**
+   - NPCs (and native TSO service NPCs with `PersistID == 0`) must **never** be added to `VMServerDriver.Clients` and must **never** increment `LotContainer.ClientCount`.
+   - All NPC actions are injected via `Lot.ForwardCommand(...)` (`FromNet = false`).
+   - When `ClientCount > 1`, `UpdateSoloOfflineState()` disables speed control, resets speed to `1x`, and `LotNpcManager` requests NPCs to leave.
+2. **Client-Server Determinism (`DynamicTuning` + `VMNetTuningCmd`):**
+   - `tso.simantics` must **never** read `SoloOfflineConfig` directly.
+   - Friendship/skill multipliers are overlaid in memory inside `LotContainer.BuildEffectiveTuning()` (never modifying SQLite `fso_tuning`) and replicated deterministically on the exact same tick via `VMNetTuningCmd`:
+     - `solo_offline` table `0`, key `0`: positive STR/LTR avatar-to-avatar gains in `VMRelationship.Execute`.
+     - `skillobjects.iff` table `8` & `global.iff` table `29`: skill learning speed.
+     - `skillobjects.iff` table `6` / `income_mul`: solo skill penalty removal (respects `events.json` to avoid double-applying).
+3. **VM Snapshot/Restore Around Server-Side Autonomy (`NpcAutonomyBrain` / `LotNpcManager`):**
+   - Any server-side call to `CheckAction` or `GetPieMenu` MUST save and restore `vm.Context.RandomSeed`, `avatar.Thread.TempRegisters`, `avatar.Thread.TempXL`, and `avatar.ObjectData[(int)VMStackObjectVariable.HideInteraction]` inside `try / finally`.
+   - Always use a private `System.Random` instance, never `vm.Context.RandomSeed`.
+4. **SQLite & Archive Data Protection:**
+   - `fso_avatars_BEFORE_UPDATE` trigger in `fsoarchive.db` aborts any update with `budget < 0`. Keep NPCs and active lot residents/owners funded (`>= SoloNpcSeeder.MIN_NPC_BUDGET`, `5000`).
+   - Original outfits of archived residents are snapshotted via `ResidentOutfitSnapshot` (`LotNpcManager`) and restored in `LotContainer.SaveAvatar()` so NPC outfit changes never overwrite archived `body*` columns.
+   - Use `da.ArchiveUsers.Create(...)` (standard SQL), **not** `SqlUsers.Create(...)` (MySQL `INSERT ... SET`). Call `da.Avatars.UpdateAvatarLotSave(...)` immediately after `da.Avatars.Create(...)` because `Create()` writes zeroed `motive_data` and omits `skill_*`.
+   - Distinguish own lot vs visited lot strictly by `avatar_id` (`PersistID`), **never** by `user_id` (Archive stores avatars under shared `user_id = 1`) and **never** by `Permissions == Visitor` (`moderation_level > 0` grants `Admin` everywhere).
+5. **Clean `.fsov` Persistence & Special Modes:**
+   - `LotContainer.Shutdown()` runs `NpcManager.DespawnAllForShutdown(Lot)` **before** `ReturnInvalidObjects()` and `SaveRing()`.
+   - `CleanLot()` clears persistent avatars, non-pet `PersistID == 0` avatars, `AvatarsByPersist`, and orphaned helper objects (`0x000007C4`, `0x3929AADC`).
+   - `LotNpcManager` never spawns during `IsSpectatorMode`, resets on `OnLotReloaded()`, and NPCs are excluded from `TickFreeRoam()`.
+6. **`SoloOfflineClock` vs 20 s Residual Shutdown Window:**
+   - Clock advances only while `ClientCount >= 1` and `SpeedMultiplier > 0`; it stays frozen on the City Map and while the app is closed.
+   - On `AvatarLeave` reaching `ClientCount == 0`, `LotContainer` snapshots the clock, saves `solo_clock.json` atomically (`.tmp` + move), and resets `SpeedMultiplier = 1`.
+   - `ResyncTime()` reads `SoloOfflineClock` instead of `DateTime.UtcNow`. Never alter global `Epoch.Now` / `DateTime.UtcNow` (used by `TaskServer`, `JobMatchmaker`, and `EventSystem`).
+7. **3x Smoothness & Watchdogs:**
+   - `VMClientDriver.TicksPerPacket` must be able to shrink back down when returning from `3x` to `1x`.
+   - `LotContainer.Run()` uses 60 Hz sub-bursts (`RunSoloSubSlice`), WinMM 1 ms timer, server TCP `NoDelay`, and real-time timers (`ElapsedMilliseconds`) so Pause and `3x` never trigger watchdogs or inactivity kicks.
+
+## 5. Recommended Areas for Full Audit
+
+- **Concurrency & lock ordering:** Interactions across `LotThreadActions`, `LotNpcManager._pendingSpawns`, `_residentOutfitSnapshots`, `SoloOfflineClock._lock` / `_fileLock`, and background DB callbacks checking `Lot.Aborting`.
+- **Long-session state/memory hygiene:** Bounding and purging cooldown/tracking dictionaries in `LotNpcManager` and `NpcAutonomyBrain` (`ClearForNpc`, `OnLotReloaded`, `DespawnAllForShutdown`).
+- **Edge cases:**
+  - Rapid exit and re-entry into the same lot within the 20 s shutdown window.
+  - `TransitionToSpectatorMode()` / `TransitionFromSpectatorMode()` reloads and tuning re-application.
+  - Live toggling of every option in `UISoloOfflineOptionsDialog` while inside a lot at `Pause` / `1x` / `3x`.
+  - A second real human joining/leaving a lot mid-session.
+  - Native service NPCs (`PersistID == 0`) lifecycle across `Shutdown()` / `CleanLot()` reload.
