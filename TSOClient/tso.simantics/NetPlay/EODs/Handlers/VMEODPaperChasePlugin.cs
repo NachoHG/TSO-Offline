@@ -17,6 +17,14 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
         private short Matches = -1;
         private short PreviousMatches = -1;
 
+        public VMEODPaperChaseState CurrentState => StateMachine.CurrentState;
+        public VMEODClient[] LobbyPlayers => Lobby.Players;
+        public VMEODPaperChaseSlot GetSlotState(int slot) => (slot >= 0 && slot < 3) ? Lobby.GetSlotData(slot) : null;
+        public short LastMatches => Matches;
+        public short LastPreviousMatches => PreviousMatches;
+        public int RoundId { get; private set; }
+        public int GuessSequence { get; private set; }
+
         private short[][] Combinations;
 
         
@@ -92,6 +100,7 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     break;
 
                 case VMEODPaperChaseState.StartRound:
+                    RoundId++;
                     ResetGame();
                     CurrentCombination = Combinations[Random.Next(0, Combinations.Length)];
                     StateMachine.TransitionTo(VMEODPaperChaseState.WaitingForThreeLetters);
@@ -103,6 +112,7 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     break;
 
                 case VMEODPaperChaseState.ThreeLettersProvided:
+                    GuessSequence++;
                     Matches = 0;
                     for (var i = 0; i < 3; i++)
                     {

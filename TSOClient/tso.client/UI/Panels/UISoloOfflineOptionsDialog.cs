@@ -18,6 +18,7 @@ namespace FSO.Client.UI.Panels
         private readonly UIButton AutoPauseCheck;
         private readonly UIButton LotOwnerNpcsCheck;
         private readonly UIButton ResidentMaintenanceCheck;
+        private readonly UIButton CoopBotsCheck;
         private readonly UIButton UnifiedClockCheck;
         private readonly UIButton RemoveSoloSkillPenaltyCheck;
         private readonly UIButton FriendshipSpeedButton;
@@ -25,6 +26,7 @@ namespace FSO.Client.UI.Panels
         private readonly UILabel NpcSocialInitLabel;
         private readonly UILabel LotOwnerNpcsLabel;
         private readonly UILabel ResidentMaintenanceLabel;
+        private readonly UILabel CoopBotsLabel;
 
         public UISoloOfflineOptionsDialog() : base(UIDialogStyle.OK, true)
         {
@@ -32,7 +34,7 @@ namespace FSO.Client.UI.Panels
             string eventsNote = BuildEventsNote(events);
             bool hasEventsNote = !string.IsNullOrEmpty(eventsNote);
 
-            SetSize(470, hasEventsNote ? 494 : 454);
+            SetSize(470, hasEventsNote ? 532 : 488);
             Caption = "Opciones de Solo Offline";
 
             var subtitle = new UILabel
@@ -88,28 +90,35 @@ namespace FSO.Client.UI.Panels
                 "Permite que dueños/roommates NPC llamen al técnico, asistenta o jardinero (o reparen/limpien/rieguen directamente si no hay teléfono).",
                 () => ApplyToggle(c => c.EnableResidentLotMaintenance = !c.EnableResidentLotMaintenance));
 
-            (UnifiedClockCheck, _) = AddToggleRow(
+            (CoopBotsCheck, CoopBotsLabel) = AddToggleRow(
                 checkboxTex,
                 252,
+                "Bots cooperativos (habilidad y mesas)",
+                "Hace que los NPCs te acompañen en estaciones de habilidad/dinero y completen mesas cooperativas (Code Cracker y Pizzería).",
+                () => ApplyToggle(c => c.EnableCoopBots = !c.EnableCoopBots));
+
+            (UnifiedClockCheck, _) = AddToggleRow(
+                checkboxTex,
+                282,
                 "Reloj offline unificado",
                 "Sincroniza la hora entre solares, mapa de la ciudad y reinicios del juego. Se pausa en el mapa y al cerrar.",
                 () => ApplyToggle(c => c.EnableUnifiedOfflineClock = !c.EnableUnifiedOfflineClock));
 
             (RemoveSoloSkillPenaltyCheck, _) = AddToggleRow(
                 checkboxTex,
-                282,
+                312,
                 "Quitar penalización de habilidad en solitario",
                 "Aplica el bono de compañeros al subir habilidades en solitario (sin alterar los pagos de dinero ni events.json).",
                 () => ApplyToggle(c => c.RemoveSoloSkillPenalty = !c.RemoveSoloSkillPenalty));
 
             FriendshipSpeedButton = AddCycleRow(
-                320,
+                350,
                 "Velocidad de amistades",
                 "Multiplica solo las ganancias positivas de STR/LTR entre avatares (1x original TSO, 2x estilo Sims 1, 3x rápido).",
                 () => ApplyToggle(c => c.FriendshipGainMultiplier = (c.FriendshipGainMultiplier % 3) + 1));
 
             SkillSpeedButton = AddCycleRow(
-                356,
+                386,
                 "Velocidad de habilidades",
                 "Acelera el ritmo de aprendizaje vía DynamicTuning sin alterar los pagos de dinero (1x original, 2x estilo Sims 1, 3x rápido)."
                     + (hasEventsNote ? " Se combina con la base de events.json." : ""),
@@ -120,7 +129,7 @@ namespace FSO.Client.UI.Panels
                 var noteLabel = new UILabel
                 {
                     Caption = eventsNote,
-                    Position = new Vector2(26, 396),
+                    Position = new Vector2(26, 426),
                     Size = new Vector2(418, 34),
                     Wrapped = true,
                 };
@@ -242,6 +251,7 @@ namespace FSO.Client.UI.Panels
             AutoPauseCheck.Selected = cfg.AutoPauseInBuyBuild;
             LotOwnerNpcsCheck.Selected = cfg.EnableLotOwnerNpcs;
             ResidentMaintenanceCheck.Selected = cfg.EnableResidentLotMaintenance;
+            CoopBotsCheck.Selected = cfg.EnableCoopBots;
             UnifiedClockCheck.Selected = cfg.EnableUnifiedOfflineClock;
             RemoveSoloSkillPenaltyCheck.Selected = cfg.RemoveSoloSkillPenalty;
             FriendshipSpeedButton.Caption = $"{SoloOfflineConfig.ClampPacingMultiplier(cfg.FriendshipGainMultiplier)}x";
@@ -255,6 +265,8 @@ namespace FSO.Client.UI.Panels
             LotOwnerNpcsLabel.Opacity = subNpcOpacity;
             ResidentMaintenanceCheck.Opacity = maintOpacity;
             ResidentMaintenanceLabel.Opacity = maintOpacity;
+            CoopBotsCheck.Opacity = subNpcOpacity;
+            CoopBotsLabel.Opacity = subNpcOpacity;
             Invalidate();
         }
     }

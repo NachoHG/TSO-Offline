@@ -21,6 +21,7 @@ namespace FSO.SoloOffline.Tests
             Assert.False(cfg.EnablePlayerFreeWill);
             Assert.True(cfg.EnableLotOwnerNpcs);
             Assert.True(cfg.EnableResidentLotMaintenance);
+            Assert.True(cfg.EnableCoopBots);
             Assert.True(cfg.EnableUnifiedOfflineClock);
             Assert.Equal(2, cfg.FriendshipGainMultiplier);
             Assert.Equal(2, cfg.SkillGainMultiplier);
@@ -58,6 +59,7 @@ namespace FSO.SoloOffline.Tests
                   "autoPauseInBuyBuild": false,
                   "enableNpcNeighbors": true,
                   "enableResidentLotMaintenance": false,
+                  "enableCoopBots": false,
                   "enableUnifiedOfflineClock": true,
                   "friendshipGainMultiplier": 0,
                   "skillGainMultiplier": 5,
@@ -70,6 +72,7 @@ namespace FSO.SoloOffline.Tests
             Assert.False(parsed.EnableSpeedControls);
             Assert.False(parsed.AutoPauseInBuyBuild);
             Assert.False(parsed.EnableResidentLotMaintenance);
+            Assert.False(parsed.EnableCoopBots);
             Assert.Equal(1, parsed.FriendshipGainMultiplier);
             Assert.Equal(3, parsed.SkillGainMultiplier);
             Assert.False(parsed.RemoveSoloSkillPenalty);
@@ -79,6 +82,7 @@ namespace FSO.SoloOffline.Tests
             Assert.NotNull(roundTrip);
             Assert.Equal(parsed.EnableSpeedControls, roundTrip.EnableSpeedControls);
             Assert.Equal(parsed.EnableResidentLotMaintenance, roundTrip.EnableResidentLotMaintenance);
+            Assert.Equal(parsed.EnableCoopBots, roundTrip.EnableCoopBots);
             Assert.Equal(parsed.FriendshipGainMultiplier, roundTrip.FriendshipGainMultiplier);
             Assert.Equal(parsed.SkillGainMultiplier, roundTrip.SkillGainMultiplier);
             Assert.Equal(parsed.RemoveSoloSkillPenalty, roundTrip.RemoveSoloSkillPenalty);
@@ -103,6 +107,7 @@ namespace FSO.SoloOffline.Tests
             clone.EnablePlayerFreeWill = true;
             clone.EnableLotOwnerNpcs = false;
             clone.EnableResidentLotMaintenance = false;
+            clone.EnableCoopBots = false;
             clone.EnableUnifiedOfflineClock = false;
             clone.FriendshipGainMultiplier = 3;
             clone.SkillGainMultiplier = 1;
@@ -121,6 +126,7 @@ namespace FSO.SoloOffline.Tests
             Assert.False(original.EnablePlayerFreeWill);
             Assert.True(original.EnableLotOwnerNpcs);
             Assert.True(original.EnableResidentLotMaintenance);
+            Assert.True(original.EnableCoopBots);
             Assert.True(original.EnableUnifiedOfflineClock);
             Assert.Equal(2, original.FriendshipGainMultiplier);
             Assert.Equal(2, original.SkillGainMultiplier);

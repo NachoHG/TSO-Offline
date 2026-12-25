@@ -343,7 +343,9 @@ namespace FSO.SoloOffline.Tests
             TestSqliteDbHelper db,
             DbLot lotPersist,
             Queue<Action> lotThreadActions,
-            Action<IEnumerable<VMAvatar>, bool> saveAvatars = null)
+            Action<IEnumerable<VMAvatar>, bool> saveAvatars = null,
+            int maxCommunityNpcs = 4,
+            int maxResidentialNpcs = 2)
         {
             var config = new LotServerConfiguration
             {
@@ -356,8 +358,9 @@ namespace FSO.SoloOffline.Tests
                         EnableNpcNeighbors = true,
                         EnableLotOwnerNpcs = true,
                         EnableResidentLotMaintenance = true,
-                        MaxNpcsOnCommunityLot = 4,
-                        MaxNpcsOnResidentialLot = 2,
+                        EnableCoopBots = true,
+                        MaxNpcsOnCommunityLot = maxCommunityNpcs,
+                        MaxNpcsOnResidentialLot = maxResidentialNpcs,
                     }
                 }
             };

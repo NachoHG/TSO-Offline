@@ -35,6 +35,7 @@ namespace FSO.Common
         private volatile bool _enablePlayerFreeWill = false;
         private volatile bool _enableLotOwnerNpcs = true;
         private volatile bool _enableResidentLotMaintenance = true;
+        private volatile bool _enableCoopBots = true;
         private volatile bool _enableUnifiedOfflineClock = true;
         private volatile int _friendshipGainMultiplier = 2;
         private volatile int _skillGainMultiplier = 2;
@@ -94,6 +95,13 @@ namespace FSO.Common
             set => _enableResidentLotMaintenance = value;
         }
 
+        [JsonProperty("enableCoopBots")]
+        public bool EnableCoopBots
+        {
+            get => _enableCoopBots;
+            set => _enableCoopBots = value;
+        }
+
         [JsonProperty("enableUnifiedOfflineClock")]
         public bool EnableUnifiedOfflineClock
         {
@@ -139,6 +147,7 @@ namespace FSO.Common
                 EnablePlayerFreeWill = EnablePlayerFreeWill,
                 EnableLotOwnerNpcs = EnableLotOwnerNpcs,
                 EnableResidentLotMaintenance = EnableResidentLotMaintenance,
+                EnableCoopBots = EnableCoopBots,
                 EnableUnifiedOfflineClock = EnableUnifiedOfflineClock,
                 FriendshipGainMultiplier = FriendshipGainMultiplier,
                 SkillGainMultiplier = SkillGainMultiplier,

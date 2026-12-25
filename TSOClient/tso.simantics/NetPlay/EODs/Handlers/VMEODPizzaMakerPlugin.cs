@@ -26,6 +26,12 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
         private int TimerFrames = 0;
         private int LastPizzaResult = 0;
 
+        public VMEODPizzaState CurrentState => State;
+        public VMEODClient[] LobbyPlayers => Players;
+        public VMEODPizzaPlayer GetPlayerState(int station) => (station >= 0 && station < 4) ? PizzaPlayers[station] : null;
+        public int RemainingTimerSeconds => Timer;
+        public int ContributionRoundId { get; private set; }
+
         public VMEODPizzaMakerPlugin(VMEODServer server) : base(server)
         {
             PopulateCards();
@@ -61,8 +67,15 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     case VMEODPizzaState.PhoneCall:
                         if (Timer == 0)
                         {
-                            ControllerClient.SendOBJEvent(new VMEODEvent((short)VMEODPizzaObjEvent.RingPhone, Players[1].Avatar.ObjectID));
-                            Timer = -1;
+                            if (Players[1]?.Avatar != null)
+                            {
+                                ControllerClient.SendOBJEvent(new VMEODEvent((short)VMEODPizzaObjEvent.RingPhone, Players[1].Avatar.ObjectID));
+                                Timer = -1;
+                            }
+                            else
+                            {
+                                EnterState(VMEODPizzaState.Lobby);
+                            }
                         }
                         break;
                     case VMEODPizzaState.Contribution:
@@ -131,6 +144,7 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     SetTimer(PhoneWaitSeconds);
                     break;
                 case VMEODPizzaState.Contribution:
+                    ContributionRoundId++;
                     SetTimer(ContributionTimeoutSeconds);
                     break;
                 case VMEODPizzaState.Bake:
@@ -139,6 +153,7 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     for (int i=0; i < 4; i++)
                     {
                         var player = PizzaPlayers[i];
+                        if (player == null) continue;
                         if (player.Contrib == null)
                         {
                             /* non-freeso
@@ -149,6 +164,19 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                             var avaID = i;
 
                             var select = CardRandom.Next(3);
+                            if (player.Hand[select] == null)
+                            {
+                                for (int h = 0; h < player.Hand.Length; h++)
+                                {
+                                    if (player.Hand[h] != null)
+                                    {
+                                        select = h;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (player.Hand[select] == null) continue;
+
                             player.Contrib = player.Hand[select];
                             InsertCard(player.Contrib);
                             ControllerClient.SendOBJEvent(new VMEODEvent((short)VMEODPizzaObjEvent.Contribute,
@@ -177,7 +205,8 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     ControllerClient.SendOBJEvent(new VMEODEvent((short)VMEODPizzaObjEvent.Bake, (short)pizzaResult));
                     break;
                 case VMEODPizzaState.Break:
-                    foreach (var player in Players) player.Send("pizza_result", LastPizzaResult.ToString());
+                    foreach (var player in Players)
+                        if (player != null) player.Send("pizza_result", LastPizzaResult.ToString());
                     ControllerClient.SendOBJEvent(new VMEODEvent((short)VMEODPizzaObjEvent.PayoutResult, (short)LastPizzaResult));
                     SetTimer(RestartDelaySeconds);
                     break;
@@ -271,7 +300,7 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
             string msg = "";
             foreach (var player in PizzaPlayers)
             {
-                msg += ((player.Contrib == null) ? "--" : player.Contrib.ToString()) + "\n";
+                msg += ((player?.Contrib == null) ? "--" : player.Contrib.ToString()) + "\n";
             }
             foreach (var player in Players)
             {

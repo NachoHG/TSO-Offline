@@ -1,8 +1,10 @@
 using FSO.Files.Formats.IFF.Chunks;
 using FSO.LotView.Model;
+using FSO.Server.Utils;
 using FSO.SimAntics;
 using FSO.SimAntics.Engine;
 using FSO.SimAntics.Model;
+using FSO.SimAntics.Model.TSOPlatform;
 using FSO.SimAntics.NetPlay.Model;
 using FSO.SimAntics.NetPlay.Model.Commands;
 using FSO.SimAntics.Primitives;
@@ -22,6 +24,26 @@ namespace FSO.Server.Servers.Lot.Domain
         Relaxed
     }
 
+    internal enum CoopStationCategory
+    {
+        None = 0,
+        Easel,
+        GnomeWorkbench,
+        Typewriter,
+        Chalkboard,
+        ChemistrySet,
+        CanningStation,
+        Telemarketing,
+        Pinata,
+        SkillCooking,
+        SkillMechanical,
+        SkillCharisma,
+        SkillBody,
+        SkillLogic,
+        SkillCreativity,
+        SkillGeneric,
+    }
+
     public sealed class NpcDecisionContext
     {
         public long SimTick;
@@ -31,6 +53,11 @@ namespace FSO.Server.Servers.Lot.Domain
         public bool AllowSocialInit;
         public bool HumanEligibleForSocial;
         public bool IsPlayerFreeWill;
+        public bool EnableCoopBots;
+        public uint HumanActiveStationGuid;
+        internal CoopStationCategory HumanActiveStationCategory;
+        public HashSet<short> HumanOwnedStationLeaderIds;
+        public bool SuppressCoopMirroring;
         public HashSet<short> ProtectedHumanLeaderObjIds;
         public Dictionary<short, int> NpcObjectUsageCounts;
         public HashSet<uint> LeavingNpcIds;
@@ -154,6 +181,18 @@ namespace FSO.Server.Servers.Lot.Domain
             0xD564C66B, // Car portal 2
         ];
 
+        private static readonly Dictionary<uint, CoopStationCategory> PayoutStationGuidMap = new()
+        {
+            { 0x9FB223CE, CoopStationCategory.Easel },
+            { 0x4DDF498C, CoopStationCategory.GnomeWorkbench },
+            { 0xF77D1200, CoopStationCategory.Typewriter },
+            { 0x76BA6BA8, CoopStationCategory.Chalkboard },
+            { 0xF662FBB4, CoopStationCategory.ChemistrySet },
+            { 0xAD0B9DD6, CoopStationCategory.CanningStation },
+            { 0xB65D7564, CoopStationCategory.Telemarketing },
+            { 0x2355AF84, CoopStationCategory.Pinata },
+        };
+
         private readonly ConcurrentDictionary<uint, bool> _blockedGuidCache = new();
         private readonly Random _rng = new();
         private readonly Dictionary<(uint npcId, short objId), long> _objectCooldownUntilTick = new();
@@ -243,7 +282,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return true;
         }
 
-        public void HandleReactiveState(VM vm, VMAvatar npc, long simTick, Func<uint, bool> isNpcFunc = null)
+        public void HandleReactiveState(VM vm, VMAvatar npc, long simTick, Func<uint, bool> isNpcFunc = null, bool isCoopEodBot = false)
         {
             if (vm == null || npc == null || npc.Dead || npc.KillTimeout != -1 || npc.Thread == null)
                 return;
@@ -301,6 +340,13 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             var active = npc.Thread.ActiveAction;
+
+            // Coop EOD bots (Code Cracker / Pizza Maker) must stay connected until the session coordinator releases them.
+            if (isCoopEodBot)
+            {
+                _activeActionTracker.Remove(npcId);
+                return;
+            }
 
             // 3) Disconnect and cancel if an NPC accidentally opened an EOD plugin.
             if (npc.Thread.EODConnection != null)
@@ -400,6 +446,21 @@ namespace FSO.Server.Servers.Lot.Domain
 
             try
             {
+                // Activity mirroring: join free stations matching the human player's active skill/money station.
+                if (ctx.EnableCoopBots
+                    && !ctx.IsPlayerFreeWill
+                    && !ctx.SuppressCoopMirroring
+                    && ctx.HumanActiveStationCategory != CoopStationCategory.None
+                    && !HasUrgentNeed(npc))
+                {
+                    var mirrorCmd = TryChooseActivityMirroringInteraction(vm, npc, ctx, out string mirrorLabel);
+                    if (mirrorCmd != null)
+                    {
+                        decisionSummary = $"Mirror '{mirrorLabel}' (objId={mirrorCmd.CalleeID}, interaction={mirrorCmd.Interaction}; cat={ctx.HumanActiveStationCategory}, trait={trait})";
+                        return mirrorCmd;
+                    }
+                }
+
                 // Chance to initiate friendly social interaction first when allowed.
                 if (ctx.AllowSocialInit && ShouldAttemptSocialFirst(npc, ctx, trait))
                 {
@@ -1026,6 +1087,12 @@ namespace FSO.Server.Servers.Lot.Domain
                         if (isPassive)
                             score *= 0.08f;
 
+                        uint humanStationGuid = ctx.HumanActiveStationGuid;
+                        var humanStationCat = ctx.HumanActiveStationCategory;
+                        uint candGuid = (obj.MasterDefinition ?? obj.Object?.OBJ)?.GUID ?? 0;
+                        var candCat = (humanStationCat != CoopStationCategory.None) ? ClassifyCoopStation(obj) : CoopStationCategory.None;
+                        bool allowMirror = ctx.EnableCoopBots && !ctx.IsPlayerFreeWill && !ctx.SuppressCoopMirroring && !HasUrgentNeed(npc);
+
                         if (score > minScore)
                         {
                             foreach (var item in pie)
@@ -1036,7 +1103,16 @@ namespace FSO.Server.Servers.Lot.Domain
 
                                 bool itemPassive = IsPassiveDecorInteraction(itemNorm);
                                 float groupMealMul = GetResidentGroupMealMultiplier(obj, item.Name, isLotResident, hasOtherSims);
-                                item.Score = (itemPassive && !isPassive ? score * 0.08f : score) * groupMealMul;
+                                float mirrorMul = GetActivityMirroringMultiplier(
+                                    allowMirror,
+                                    isPlayerFreeWill,
+                                    false,
+                                    humanStationGuid,
+                                    humanStationCat,
+                                    candGuid,
+                                    candCat,
+                                    itemNorm);
+                                item.Score = (itemPassive && !isPassive ? score * 0.08f : score) * groupMealMul * mirrorMul;
                                 item.Callee = obj;
                                 if (itemPassive)
                                     passiveActions.Add((item, isShowerOrTub));
@@ -1261,6 +1337,20 @@ namespace FSO.Server.Servers.Lot.Domain
 
                     float score = ScoreNonAutonomyInteraction(avatar, obj, norm, trait, isPlayerFreeWill, isLotResident, isBed, isShowerOrTub);
                     score *= GetResidentGroupMealMultiplier(obj, item.Name, isLotResident, hasOtherSims);
+                    if (ctx.EnableCoopBots && !isPlayerFreeWill && !ctx.SuppressCoopMirroring && ctx.HumanActiveStationCategory != CoopStationCategory.None)
+                    {
+                        uint candGuid = (obj.MasterDefinition ?? obj.Object?.OBJ)?.GUID ?? 0;
+                        var candCat = ClassifyCoopStation(obj);
+                        score *= GetActivityMirroringMultiplier(
+                            true,
+                            false,
+                            HasUrgentNeed(avatar),
+                            ctx.HumanActiveStationGuid,
+                            ctx.HumanActiveStationCategory,
+                            candGuid,
+                            candCat,
+                            norm);
+                    }
                     score /= (1f + 0.02f * distance);
                     score *= recencyMul;
                     if (joinable && npcUsageCount == 1)
@@ -1816,6 +1906,259 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             return null;
+        }
+
+        internal static bool IsPayoutWorkStation(CoopStationCategory cat)
+        {
+            return cat >= CoopStationCategory.Easel && cat <= CoopStationCategory.Pinata;
+        }
+
+        internal static CoopStationCategory ClassifyCoopStation(
+            uint guid,
+            string semiGlobalFilename,
+            string searchText,
+            ushort ratingSkillFlags)
+        {
+            if (guid != 0 && PayoutStationGuidMap.TryGetValue(guid, out var payoutCat))
+                return payoutCat;
+
+            bool isSkillSemiGlobal = !string.IsNullOrEmpty(semiGlobalFilename)
+                && semiGlobalFilename.Equals("skillobjects.iff", StringComparison.OrdinalIgnoreCase);
+
+            if (ratingSkillFlags == 0 && !isSkillSemiGlobal)
+                return CoopStationCategory.None;
+
+            string text = (searchText ?? string.Empty).ToLowerInvariant();
+            if (text.Contains("easel")) return CoopStationCategory.Easel;
+            if (text.Contains("gnome")) return CoopStationCategory.GnomeWorkbench;
+            if (text.Contains("typewriter")) return CoopStationCategory.Typewriter;
+            if (text.Contains("chalkboard")) return CoopStationCategory.Chalkboard;
+            if (text.Contains("chemistry") || text.Contains("chemset")) return CoopStationCategory.ChemistrySet;
+            if (text.Contains("canning")) return CoopStationCategory.CanningStation;
+            if (text.Contains("telemarket")) return CoopStationCategory.Telemarketing;
+            if (text.Contains("pinata")) return CoopStationCategory.Pinata;
+            if (text.Contains("bookcase") || text.Contains("bookshelf")) return CoopStationCategory.SkillCooking;
+            if (text.Contains("mirror") || text.Contains("podium")) return CoopStationCategory.SkillCharisma;
+            if (text.Contains("treadmill") || text.Contains("exercise") || text.Contains("weight") || text.Contains("bench")) return CoopStationCategory.SkillBody;
+            if (text.Contains("chess") || text.Contains("telescope")) return CoopStationCategory.SkillLogic;
+            if (text.Contains("piano") || text.Contains("guitar") || text.Contains("synth") || text.Contains("keyboard")) return CoopStationCategory.SkillCreativity;
+            if (text.Contains("workbench") || text.Contains("mechanic") || text.Contains("tool")) return CoopStationCategory.SkillMechanical;
+
+            return CoopStationCategory.SkillGeneric;
+        }
+
+        internal CoopStationCategory ClassifyCoopStation(VMEntity obj)
+        {
+            if (obj == null || obj.Dead || obj is VMAvatar)
+                return CoopStationCategory.None;
+            if (IsBlockedOrEodObject(obj))
+                return CoopStationCategory.None;
+            if (IsCookingOrFoodObject(obj) || IsBedObject(obj) || IsShowerOrBathtub(obj) || IsToiletObject(obj))
+                return CoopStationCategory.None;
+
+            var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
+            uint guid = objDef?.GUID ?? 0;
+            ushort skillFlags = objDef?.RatingSkillFlags ?? 0;
+            string sgFile = obj.SemiGlobal?.Iff?.Filename ?? string.Empty;
+            string text = GetObjectSearchText(obj);
+            return ClassifyCoopStation(guid, sgFile, text, skillFlags);
+        }
+
+        internal static float GetActivityMirroringMultiplier(
+            bool enableCoopBots,
+            bool isPlayerFreeWill,
+            bool hasUrgentNeed,
+            uint humanStationGuid,
+            CoopStationCategory humanStationCategory,
+            uint candidateGuid,
+            CoopStationCategory candidateCategory,
+            string normalizedInteractionName)
+        {
+            if (!enableCoopBots || isPlayerFreeWill || hasUrgentNeed || humanStationCategory == CoopStationCategory.None)
+                return 1.0f;
+            if (candidateCategory == CoopStationCategory.None)
+                return 1.0f;
+            if (IsPassiveDecorInteraction(normalizedInteractionName))
+                return 1.0f;
+
+            string norm = normalizedInteractionName ?? string.Empty;
+            if (norm.Contains("sell") || norm.Contains("clean") || norm.Contains("scrap")
+                || norm.Contains("dispose") || norm.Contains("throw away") || norm.Contains("clear"))
+                return 1.0f;
+
+            if (humanStationGuid != 0 && candidateGuid == humanStationGuid)
+                return 12.0f;
+            if (candidateCategory == humanStationCategory)
+                return 6.0f;
+
+            return 1.0f;
+        }
+
+        internal static bool CanBotCleanStation(
+            bool enableCoopBots,
+            short stationLeaderId,
+            uint botPersistId,
+            uint? recordedOwnerBotId,
+            bool isHumanOwnedStation,
+            bool isProtectedHumanObject,
+            bool isOccupied,
+            bool isBroken,
+            uint botBudget,
+            bool isSellAction)
+        {
+            if (!enableCoopBots || stationLeaderId == 0 || botPersistId == 0)
+                return false;
+            if (!recordedOwnerBotId.HasValue || recordedOwnerBotId.Value != botPersistId)
+                return false;
+            if (isHumanOwnedStation || isProtectedHumanObject || isOccupied || isBroken)
+                return false;
+            if (!isSellAction && botBudget < SoloNpcSeeder.MIN_NPC_BUDGET)
+                return false;
+            return true;
+        }
+
+        internal static int ScoreBotStationCleanupInteraction(string rawName)
+        {
+            string norm = NormalizeInteractionName(rawName);
+            if (string.IsNullOrEmpty(norm))
+                return 0;
+
+            if (norm.Contains("delete") || norm.Contains("buy") || norm.Contains("restock")
+                || norm.Contains("have maid") || norm.Contains("have repairman") || norm.Contains("have gardener")
+                || norm.Contains("force "))
+                return 0;
+
+            // Check explicit sell/cleanup verbs BEFORE work-verb rejection so "Sell Painting",
+            // "Sell Gnome", "Clear Easel", or "Scrap Gnome" are properly recognized.
+            if (norm == "sell" || norm.StartsWith("sell ") || norm.Contains("cash out") || norm.Contains("collect"))
+                return 100;
+
+            if (norm == "clear" || norm.StartsWith("clear ") || norm == "clean" || norm == "clean up"
+                || norm == "scrap" || norm.StartsWith("scrap ") || norm.Contains("discard")
+                || norm.Contains("dispose") || norm.Contains("throw away") || norm.Contains("empty"))
+                return 60;
+
+            return 0;
+        }
+
+        private VMNetInteractionCmd TryChooseActivityMirroringInteraction(
+            VM vm,
+            VMAvatar npc,
+            NpcDecisionContext ctx,
+            out string chosenLabel)
+        {
+            chosenLabel = null;
+            var entities = vm?.Entities;
+            if (entities == null || entities.Count == 0)
+                return null;
+
+            uint botBudget = (npc.TSOState as VMTSOEntityState)?.Budget?.Value ?? 0;
+            bool needPayoutBudget = IsPayoutWorkStation(ctx.HumanActiveStationCategory);
+            if (needPayoutBudget && botBudget < SoloNpcSeeder.MIN_NPC_BUDGET)
+                return null;
+
+            var seenLeaders = new HashSet<short>();
+            VMEntity bestObj = null;
+            VMPieMenuInteraction bestItem = null;
+            int bestRank = 0;
+            int bestDistSq = int.MaxValue;
+
+            for (int i = 0; i < entities.Count; i++)
+            {
+                var iobj = entities[i];
+                if (iobj is not VMGameObject || iobj.Dead || iobj.Position == LotTilePos.OUT_OF_WORLD)
+                    continue;
+
+                var obj = iobj.MultitileGroup?.GetInteractionGroupLeader(iobj) ?? iobj;
+                if (obj == null || obj.Dead || obj is VMAvatar || !seenLeaders.Add(obj.ObjectID))
+                    continue;
+                if (obj is VMGameObject go && go.Disabled > 0)
+                    continue;
+                if (ctx.ProtectedHumanLeaderObjIds != null && ctx.ProtectedHumanLeaderObjIds.Contains(obj.ObjectID))
+                    continue;
+                if (ctx.HumanOwnedStationLeaderIds != null && ctx.HumanOwnedStationLeaderIds.Contains(obj.ObjectID))
+                    continue;
+                if (LotNpcManager.IsObjectBroken(obj))
+                    continue;
+                if (_objectCooldownUntilTick.TryGetValue((npc.PersistID, obj.ObjectID), out long cdUntil) && ctx.SimTick < cdUntil)
+                    continue;
+
+                uint candGuid = (obj.MasterDefinition ?? obj.Object?.OBJ)?.GUID ?? 0;
+                var candCat = ClassifyCoopStation(obj);
+                bool exactGuid = ctx.HumanActiveStationGuid != 0 && candGuid == ctx.HumanActiveStationGuid;
+                bool sameCat = candCat == ctx.HumanActiveStationCategory;
+                if (!exactGuid && !sameCat)
+                    continue;
+
+                int npcUsageCount = (ctx.NpcObjectUsageCounts != null && ctx.NpcObjectUsageCounts.TryGetValue(obj.ObjectID, out int cnt)) ? cnt : 0;
+                bool inUse = obj.GetFlag(VMEntityFlags.Occupied);
+
+                npc.ObjectData[(int)VMStackObjectVariable.HideInteraction] = 0;
+                List<VMPieMenuInteraction> menu;
+                try
+                {
+                    menu = obj.GetPieMenu(vm, npc, false, false);
+                }
+                catch
+                {
+                    continue;
+                }
+                if (menu == null || menu.Count == 0)
+                    continue;
+
+                int dx = obj.Position.TileX - npc.Position.TileX;
+                int dy = obj.Position.TileY - npc.Position.TileY;
+                int distSq = dx * dx + dy * dy;
+
+                for (int j = 0; j < menu.Count; j++)
+                {
+                    var item = menu[j];
+                    if (item == null || item.IsTooltip || item.Entry == null)
+                        continue;
+                    if ((item.Entry.Flags & TTABFlags.Debug) != 0)
+                        continue;
+
+                    bool joinable = obj.TreeTable?.Interactions != null && obj.TreeTable.Interactions.Any(x => x.JoiningIndex == item.ID);
+                    if (inUse && !joinable) continue;
+                    if (!joinable && npcUsageCount >= 1) continue;
+                    if (joinable && npcUsageCount >= MAX_NPCS_PER_JOINABLE_OBJECT) continue;
+
+                    string norm = NormalizeInteractionName(item.Name);
+                    if (IsDisallowedAutonomousInteraction(norm, npc, false, ctx.IsResidentialLot, ctx.IsLotResident))
+                        continue;
+                    if (IsPassiveDecorInteraction(norm))
+                        continue;
+                    if (ScoreBotStationCleanupInteraction(item.Name) > 0)
+                        continue;
+                    if (norm.Contains("clear") || norm.Contains("clean") || norm.Contains("scrap") || norm.Contains("sell"))
+                        continue;
+
+                    int rank = exactGuid ? 2 : 1;
+                    if (rank > bestRank || (rank == bestRank && distSq < bestDistSq))
+                    {
+                        bestRank = rank;
+                        bestDistSq = distSq;
+                        bestObj = obj;
+                        bestItem = item;
+                    }
+                }
+            }
+
+            if (bestObj == null || bestItem == null)
+                return null;
+
+            _objectCooldownUntilTick[(npc.PersistID, bestObj.ObjectID)] = ctx.SimTick + OBJECT_COOLDOWN_TICKS;
+            RecordRecentObject(npc.PersistID, bestObj.ObjectID);
+            chosenLabel = $"{bestObj} / {bestItem.Name ?? "?"}";
+
+            return new VMNetInteractionCmd
+            {
+                ActorUID = npc.PersistID,
+                CalleeID = bestObj.ObjectID,
+                Interaction = bestItem.ID,
+                Param0 = bestItem.Param0,
+                Global = bestItem.Global,
+            };
         }
 
         private bool IsBlockedOrEodObject(VMEntity obj)

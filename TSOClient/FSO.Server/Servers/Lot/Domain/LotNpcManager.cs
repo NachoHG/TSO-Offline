@@ -83,6 +83,9 @@ namespace FSO.Server.Servers.Lot.Domain
         private const uint GUID_ASH = 0x63416BA1;
         private const uint GUID_ROACHES = 0x4415A98E;
         private const uint GUID_TRASH_PILE = 0x7F907075;
+        private const uint GUID_CRAFTED_GNOME = 0xC14849AC;
+        private const long STATION_CLEANUP_RETRY_COOLDOWN_TICKS = 30 * 15;
+        private const int MAX_STATION_CLEANUP_ATTEMPTS = 2;
 
         private static readonly HashSet<uint> KnownFoodGuids =
         [
@@ -133,6 +136,11 @@ namespace FSO.Server.Servers.Lot.Domain
             public bool LateNightCurfew;
             public bool LeaveRequested;
             public bool IsLotResident;
+            public bool IsTemporaryCoopBot;
+            public short LastWorkedStationLeaderId;
+            public long LastWorkedStationSimTick;
+            public long NextStationCleanupSimTick;
+            public int StationCleanupAttempts;
             public bool PendingFoodReadyAnnouncement;
             public long PendingFoodRequestedSimTick;
             public long PendingFoodExpiresSimTick;
@@ -158,6 +166,9 @@ namespace FSO.Server.Servers.Lot.Domain
         private readonly Dictionary<short, long> _humanRecentObjectsUntilTick = new();
         private readonly Dictionary<uint, long> _recentlyDepartedUntilTick = new();
         private readonly Dictionary<uint, long> _askFoodCooldownUntilTick = new();
+        private readonly Dictionary<short, uint> _botOwnedStationLeaders = new();
+        private readonly HashSet<short> _humanOwnedStationLeaders = new();
+        private readonly CoopBotCoordinator _coopCoordinator = new();
         private readonly NpcAutonomyBrain _brain = new();
         private readonly Random _rng = new();
         private readonly Random _bgRng = new();
@@ -177,6 +188,10 @@ namespace FSO.Server.Servers.Lot.Domain
         private ushort _activeFreeWillActionUid;
         private bool _wasNpcNeighborsEnabled;
         private bool _wasLotOwnerNpcsEnabled;
+        private bool _wasCoopBotsEnabled;
+        private uint _humanActiveStationGuid;
+        private CoopStationCategory _humanActiveStationCategory;
+        private long _lastTempCoopSpawnTick;
         private bool _residentSpawnInFlight;
         private bool _residentPoolExhausted;
         private int _roundRobinIndex;
@@ -218,6 +233,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _enqueueLotAction = enqueueLotAction;
             _wasNpcNeighborsEnabled = IsNpcNeighborsMasterEnabled();
             _wasLotOwnerNpcsEnabled = IsLotOwnerNpcsEnabled();
+            _wasCoopBotsEnabled = IsCoopBotsEnabled();
         }
 
         public bool IsNpc(uint persistId)
@@ -259,6 +275,12 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             return IsLotOwnerNpcsEnabled()
                 && (_config.Archive?.SoloOffline?.EnableResidentLotMaintenance ?? true);
+        }
+
+        private bool IsCoopBotsEnabled()
+        {
+            return IsNpcNeighborsMasterEnabled()
+                && (_config.Archive?.SoloOffline?.EnableCoopBots ?? true);
         }
 
         private bool IsPlayerFreeWillEnabled()
@@ -431,6 +453,21 @@ namespace FSO.Server.Servers.Lot.Domain
                 LOG.Info("SoloOffline: EnableLotOwnerNpcs enabled on lot {0}; scheduling real resident arrivals.", _context.DbId);
             }
 
+            bool coopBotsEnabled = IsCoopBotsEnabled();
+            if (!coopBotsEnabled && _wasCoopBotsEnabled)
+            {
+                _wasCoopBotsEnabled = false;
+                if (_coopCoordinator.HasActiveSession)
+                    _coopCoordinator.EndSession(lot, id => OnCoopBotReleased(lot, id));
+                DismissOrphanedTemporaryCoopBots(lot);
+                LOG.Info("SoloOffline: EnableCoopBots disabled on lot {0}; ended any active coop session.", _context.DbId);
+            }
+            else if (coopBotsEnabled && !_wasCoopBotsEnabled)
+            {
+                _wasCoopBotsEnabled = true;
+                LOG.Info("SoloOffline: EnableCoopBots enabled on lot {0}.", _context.DbId);
+            }
+
             bool residentialQuietHours = isResidential && IsResidentialQuietHours(currentHour);
             bool residentialLateNight = isResidential && IsResidentialLateNight(currentHour);
 
@@ -448,8 +485,17 @@ namespace FSO.Server.Servers.Lot.Domain
 
                     if (!rec.LeaveRequested && ava.KillTimeout == -1)
                     {
-                        if (!rec.IsLotResident)
+                        bool inCoopSession = _coopCoordinator.IsCoopBot(kvp.Key);
+                        if (!rec.IsLotResident && !inCoopSession)
                         {
+                            if (rec.IsTemporaryCoopBot && !_coopCoordinator.HasActiveSession)
+                            {
+                                rec.LeaveRequested = true;
+                                lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = kvp.Key });
+                                LOG.Info("Temporary coop bot {0} leaving lot {1} (session ended).", kvp.Key, _context.DbId);
+                                continue;
+                            }
+
                             // Schedule polite staggered departure during late night on residential lots for visitors only.
                             if (residentialLateNight && !rec.LateNightCurfew)
                             {
@@ -464,6 +510,22 @@ namespace FSO.Server.Servers.Lot.Domain
                             bool lowHygieneResidential = isResidential && ava.GetMotiveData(VMMotive.Hygiene) < -65;
                             if (visitExpired || exhausted || lowHygieneResidential)
                             {
+                                // Give visitors one chance to sell/clear their own finished station work before departing.
+                                if (coopBotsEnabled
+                                    && visitExpired
+                                    && !exhausted
+                                    && rec.LastWorkedStationLeaderId != 0
+                                    && rec.StationCleanupAttempts == 0
+                                    && NpcAutonomyBrain.IsAvatarIdle(ava))
+                                {
+                                    var protectedBeforeLeave = CollectProtectedHumanLeaderObjIds(lot);
+                                    if (TryDispatchBotStationCleanup(lot, ava, rec, protectedBeforeLeave))
+                                    {
+                                        rec.PlannedLeaveSimTick = _simTicksElapsed + 300;
+                                        continue;
+                                    }
+                                }
+
                                 rec.LeaveRequested = true;
                                 _recentlyDepartedUntilTick[kvp.Key] = _simTicksElapsed + RECENTLY_DEPARTED_COOLDOWN_TICKS;
                                 lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = kvp.Key });
@@ -552,13 +614,26 @@ namespace FSO.Server.Servers.Lot.Domain
                         var ava = lot.GetAvatarByPersist(rec.AvatarId);
                         if (ava != null && ava.KillTimeout == -1)
                         {
-                            _brain.HandleReactiveState(lot, ava, _simTicksElapsed, IsNpc);
+                            bool isCoopBot = _coopCoordinator.IsCoopBot(rec.AvatarId);
+                            _brain.HandleReactiveState(lot, ava, _simTicksElapsed, IsNpc, isCoopBot);
                         }
                     }
 
                     UpdatePendingFoodAnnouncements(lot, humanAvatar);
                 }
             }
+
+            // Cooperative EOD bots (Code Cracker / Pizza Maker).
+            _coopCoordinator.Tick(
+                lot,
+                humanAvatar,
+                _simTicksElapsed,
+                coopBotsEnabled,
+                () => SelectCoopBotCandidates(lot),
+                botId => _activeNpcs.TryGetValue(botId, out var r) && !r.LeaveRequested,
+                botId => CancelCasualActionForCoopBot(lot, botId),
+                shortage => RequestTemporaryCoopBotSpawns(lot, shortage),
+                botId => OnCoopBotReleased(lot, botId));
 
             if (_activeNpcs.Count == 0) return;
 
@@ -606,6 +681,9 @@ namespace FSO.Server.Servers.Lot.Domain
                 if (!_activeNpcs.TryGetValue(candidateId, out var rec) || rec.LeaveRequested)
                     continue;
 
+                if (_coopCoordinator.IsCoopBot(candidateId))
+                    continue;
+
                 if (_simTicksElapsed < rec.NextDecisionSimTick)
                     continue;
 
@@ -617,6 +695,19 @@ namespace FSO.Server.Servers.Lot.Domain
                     continue;
 
                 protectedHumanObjIds ??= CollectProtectedHumanLeaderObjIds(lot);
+
+                // Clean up/sell bot's own finished station work before wandering away or leaving stations blocked.
+                if (coopBotsEnabled
+                    && rec.LastWorkedStationLeaderId != 0
+                    && _simTicksElapsed >= rec.NextStationCleanupSimTick
+                    && TryDispatchBotStationCleanup(lot, ava, rec, protectedHumanObjIds))
+                {
+                    rec.LastDecisionSimTick = _simTicksElapsed;
+                    _lastBrainEvalTimestamp = nowTs;
+                    _roundRobinIndex = (_roundRobinIndex + i + 1) % npcIds.Count;
+                    break;
+                }
+
                 npcObjUsageCounts ??= CollectNpcObjectUsageCounts(lot);
                 leavingNpcIds ??= new HashSet<uint>(_activeNpcs.Values.Where(r => r.LeaveRequested).Select(r => r.AvatarId));
 
@@ -633,6 +724,11 @@ namespace FSO.Server.Servers.Lot.Domain
                     AllowSocialInit = allowSocialInit,
                     HumanEligibleForSocial = humanEligibleForSocial,
                     IsPlayerFreeWill = false,
+                    EnableCoopBots = coopBotsEnabled,
+                    HumanActiveStationGuid = _humanActiveStationGuid,
+                    HumanActiveStationCategory = _humanActiveStationCategory,
+                    HumanOwnedStationLeaderIds = _humanOwnedStationLeaders,
+                    SuppressCoopMirroring = rec.PendingFoodReadyAnnouncement,
                     ProtectedHumanLeaderObjIds = protectedHumanObjIds,
                     NpcObjectUsageCounts = npcObjUsageCounts,
                     LeavingNpcIds = leavingNpcIds,
@@ -651,11 +747,24 @@ namespace FSO.Server.Servers.Lot.Domain
                     rec.NextDecisionSimTick = _simTicksElapsed + _rng.Next(120, 240);
                     if (cmd is VMNetInteractionCmd icmd)
                     {
-                        short leaderId = ResolveLeaderId(lot.GetObjectById(icmd.CalleeID));
+                        var targetEnt = lot.GetObjectById(icmd.CalleeID);
+                        short leaderId = ResolveLeaderId(targetEnt);
                         if (leaderId != 0)
                         {
                             rec.PendingTargetLeaderObjId = leaderId;
                             rec.PendingTargetUntilSimTick = _simTicksElapsed + PENDING_TARGET_HOLD_TICKS;
+
+                            var leaderEnt = lot.GetObjectById(leaderId);
+                            var stationCat = _brain.ClassifyCoopStation(leaderEnt);
+                            if (NpcAutonomyBrain.IsPayoutWorkStation(stationCat)
+                                && !_humanOwnedStationLeaders.Contains(leaderId))
+                            {
+                                _botOwnedStationLeaders[leaderId] = candidateId;
+                                rec.LastWorkedStationLeaderId = leaderId;
+                                rec.LastWorkedStationSimTick = _simTicksElapsed;
+                                rec.NextStationCleanupSimTick = _simTicksElapsed + 180;
+                                rec.StationCleanupAttempts = 0;
+                            }
                         }
                     }
                     lot.ForwardCommand(cmd);
@@ -783,6 +892,9 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
 
+            _humanActiveStationGuid = 0;
+            _humanActiveStationCategory = CoopStationCategory.None;
+
             if (human != null && human.Thread != null)
             {
                 long protectUntil = _simTicksElapsed + HUMAN_RECENT_OBJ_PROTECT_TICKS;
@@ -792,7 +904,18 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 short activeLeader = ResolveLeaderId(human.Thread.ActiveAction?.Callee);
                 if (activeLeader != 0)
+                {
                     _humanRecentObjectsUntilTick[activeLeader] = protectUntil;
+                    var activeEnt = lot.GetObjectById(activeLeader);
+                    var activeCat = _brain.ClassifyCoopStation(activeEnt);
+                    if (activeCat != CoopStationCategory.None)
+                    {
+                        _humanActiveStationGuid = (activeEnt.MasterDefinition ?? activeEnt.Object?.OBJ)?.GUID ?? 0;
+                        _humanActiveStationCategory = activeCat;
+                        _humanOwnedStationLeaders.Add(activeLeader);
+                        _botOwnedStationLeaders.Remove(activeLeader);
+                    }
+                }
 
                 foreach (var q in human.Thread.Queue)
                 {
@@ -801,7 +924,21 @@ namespace FSO.Server.Servers.Lot.Domain
                         continue;
                     short qLeader = ResolveLeaderId(q.Callee);
                     if (qLeader != 0)
+                    {
                         _humanRecentObjectsUntilTick[qLeader] = protectUntil;
+                        var qEnt = lot.GetObjectById(qLeader);
+                        var qCat = _brain.ClassifyCoopStation(qEnt);
+                        if (qCat != CoopStationCategory.None)
+                        {
+                            _humanOwnedStationLeaders.Add(qLeader);
+                            _botOwnedStationLeaders.Remove(qLeader);
+                            if (_humanActiveStationCategory == CoopStationCategory.None)
+                            {
+                                _humanActiveStationGuid = (qEnt.MasterDefinition ?? qEnt.Object?.OBJ)?.GUID ?? 0;
+                                _humanActiveStationCategory = qCat;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1490,6 +1627,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 var ava = lot.GetAvatarByPersist(rec.AvatarId);
                 if (ava != null && !ava.Dead && ava.KillTimeout == -1)
                 {
+                    try { lot.EODHost?.ForceDisconnect(ava); } catch { }
                     lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = rec.AvatarId });
                 }
             }
@@ -1498,6 +1636,9 @@ namespace FSO.Server.Servers.Lot.Domain
         public void RequestAllLeave(VM lot)
         {
             if (lot == null || lot.Aborting) return;
+            if (_coopCoordinator.HasActiveSession)
+                _coopCoordinator.EndSession(lot, id => OnCoopBotReleased(lot, id));
+
             foreach (var rec in _activeNpcs.Values)
             {
                 if (rec.LeaveRequested) continue;
@@ -1505,6 +1646,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 var ava = lot.GetAvatarByPersist(rec.AvatarId);
                 if (ava != null && !ava.Dead && ava.KillTimeout == -1)
                 {
+                    try { lot.EODHost?.ForceDisconnect(ava); } catch { }
                     lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = rec.AvatarId });
                 }
             }
@@ -1524,6 +1666,12 @@ namespace FSO.Server.Servers.Lot.Domain
             _humanRecentObjectsUntilTick.Clear();
             _recentlyDepartedUntilTick.Clear();
             _askFoodCooldownUntilTick.Clear();
+            _botOwnedStationLeaders.Clear();
+            _humanOwnedStationLeaders.Clear();
+            _coopCoordinator.Reset();
+            _humanActiveStationGuid = 0;
+            _humanActiveStationCategory = CoopStationCategory.None;
+            _lastTempCoopSpawnTick = 0;
             _humanAvatarId = 0;
             _humanIdleSinceSimTick = -1;
             _humanIdleSinceRealTs = 0;
@@ -1569,6 +1717,15 @@ namespace FSO.Server.Servers.Lot.Domain
             _humanRecentObjectsUntilTick.Clear();
             _recentlyDepartedUntilTick.Clear();
             _askFoodCooldownUntilTick.Clear();
+            _botOwnedStationLeaders.Clear();
+            _humanOwnedStationLeaders.Clear();
+            if (_coopCoordinator.HasActiveSession)
+                _coopCoordinator.EndSession(lot, null);
+            else
+                _coopCoordinator.Reset();
+            _humanActiveStationGuid = 0;
+            _humanActiveStationCategory = CoopStationCategory.None;
+            _lastTempCoopSpawnTick = 0;
             _humanIdleSinceSimTick = -1;
             _humanIdleSinceRealTs = 0;
             _pendingFreeWillCalleeId = 0;
@@ -2187,6 +2344,7 @@ namespace FSO.Server.Servers.Lot.Domain
             foreach (var rec in _activeNpcs.Values)
             {
                 if (!rec.IsLotResident || rec.LeaveRequested) continue;
+                if (_coopCoordinator.IsCoopBot(rec.AvatarId)) continue;
                 var ava = lot.GetAvatarByPersist(rec.AvatarId);
                 if (!IsResidentInterruptibleForMaintenance(ava, rec, out bool isIdle, out var cancelAct))
                     continue;
@@ -2594,6 +2752,393 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
             return false;
+        }
+
+        internal uint HumanActiveStationGuid => _humanActiveStationGuid;
+        internal CoopStationCategory HumanActiveStationCategory => _humanActiveStationCategory;
+        internal bool IsStationHumanOwned(short leaderId) => _humanOwnedStationLeaders.Contains(leaderId);
+        internal bool HasActiveCoopSession => _coopCoordinator.HasActiveSession;
+        internal int ActiveCoopAssignedBotCount => _coopCoordinator.AssignedBotCount;
+
+        private void OnCoopBotReleased(VM lot, uint botId)
+        {
+            if (!_activeNpcs.TryGetValue(botId, out var rec))
+                return;
+
+            rec.NextDecisionSimTick = _simTicksElapsed + 90;
+            if (rec.IsTemporaryCoopBot && !rec.LeaveRequested)
+            {
+                rec.LeaveRequested = true;
+                var ava = lot?.GetAvatarByPersist(botId);
+                if (ava != null && !ava.Dead && ava.KillTimeout == -1)
+                {
+                    lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = botId });
+                    LOG.Info("Temporary coop bot '{0}' (id={1}) dismissed after coop session ended.", ava.Name, botId);
+                }
+            }
+        }
+
+        private void DismissOrphanedTemporaryCoopBots(VM lot)
+        {
+            if (lot == null || lot.Aborting) return;
+            foreach (var rec in _activeNpcs.Values)
+            {
+                if (!rec.IsTemporaryCoopBot || rec.LeaveRequested || _coopCoordinator.IsCoopBot(rec.AvatarId))
+                    continue;
+                rec.LeaveRequested = true;
+                var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                if (ava != null && !ava.Dead && ava.KillTimeout == -1)
+                    lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = rec.AvatarId });
+            }
+        }
+
+        private List<uint> SelectCoopBotCandidates(VM lot)
+        {
+            // Order: idle visitors -> idle residents -> casual-leisure visitors -> casual-leisure residents.
+            var idleVisitors = new List<uint>();
+            var idleResidents = new List<uint>();
+            var casualVisitors = new List<uint>();
+            var casualResidents = new List<uint>();
+
+            foreach (var rec in _activeNpcs.Values)
+            {
+                if (rec.LeaveRequested || _coopCoordinator.IsCoopBot(rec.AvatarId))
+                    continue;
+                if (rec.PendingFoodReadyAnnouncement)
+                    continue;
+
+                var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                if (!IsResidentInterruptibleForMaintenance(ava, rec, out bool isIdle, out _))
+                    continue;
+
+                if (isIdle)
+                {
+                    if (rec.IsLotResident) idleResidents.Add(rec.AvatarId);
+                    else idleVisitors.Add(rec.AvatarId);
+                }
+                else
+                {
+                    if (rec.IsLotResident) casualResidents.Add(rec.AvatarId);
+                    else casualVisitors.Add(rec.AvatarId);
+                }
+            }
+
+            var ordered = new List<uint>(idleVisitors.Count + idleResidents.Count + casualVisitors.Count + casualResidents.Count);
+            ordered.AddRange(idleVisitors);
+            ordered.AddRange(idleResidents);
+            ordered.AddRange(casualVisitors);
+            ordered.AddRange(casualResidents);
+            return ordered;
+        }
+
+        private void CancelCasualActionForCoopBot(VM lot, uint botId)
+        {
+            var ava = lot?.GetAvatarByPersist(botId);
+            if (ava?.Thread == null) return;
+            var active = ava.Thread.ActiveAction;
+            if (active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle)
+            {
+                lot.ForwardCommand(new VMNetInteractionCancelCmd
+                {
+                    ActorUID = botId,
+                    ActionUID = active.UID,
+                });
+            }
+        }
+
+        private void RequestTemporaryCoopBotSpawns(VM lot, int shortage)
+        {
+            if (shortage <= 0 || !IsCoopBotsEnabled() || !_coopCoordinator.HasActiveSession)
+                return;
+
+            if ((_simTicksElapsed - _lastTempCoopSpawnTick) < 30)
+                return;
+            _lastTempCoopSpawnTick = _simTicksElapsed;
+
+            int activeOrPendingTemp;
+            lock (_pendingSpawns)
+            {
+                activeOrPendingTemp = _activeNpcs.Values.Count(r => r.IsTemporaryCoopBot && !r.LeaveRequested);
+                if (_pendingSpawns.Count >= shortage)
+                    return;
+            }
+
+            if (activeOrPendingTemp >= 3)
+                return;
+
+            BeginSpawnTemporaryCoopBot(lot);
+        }
+
+        private void BeginSpawnTemporaryCoopBot(VM lot)
+        {
+            HashSet<uint> excludedIds;
+            lock (_pendingSpawns)
+            {
+                excludedIds = new HashSet<uint>(_activeNpcs.Keys);
+                excludedIds.UnionWith(_pendingSpawns);
+            }
+
+            _host.InBackground(() =>
+            {
+                uint chosenId = 0;
+                try
+                {
+                    using var da = _daFactory.Get();
+                    if (!_cachedSystemUserId.HasValue)
+                    {
+                        _cachedSystemUserId = SoloNpcSeeder.GetSystemUserId(da);
+                        if (!_cachedSystemUserId.HasValue && _config.Archive != null && _lotPersist != null)
+                        {
+                            _cachedSystemUserId = SoloNpcSeeder.EnsureSeeded(
+                                _daFactory, FSO.Content.Content.Get(), _lotPersist.shard_id, _config.Archive);
+                        }
+                    }
+
+                    if (!_cachedSystemUserId.HasValue)
+                        return;
+
+                    var pool = da.Avatars.GetByUserId(_cachedSystemUserId.Value);
+                    if (pool == null || pool.Count == 0)
+                        return;
+
+                    var candidates = pool.Where(a =>
+                        !excludedIds.Contains(a.avatar_id)
+                        && da.AvatarClaims.GetByAvatarID(a.avatar_id) == null).ToList();
+                    if (candidates.Count == 0)
+                        return;
+
+                    var chosen = candidates[_bgRng.Next(candidates.Count)];
+                    chosenId = chosen.avatar_id;
+                    lock (_pendingSpawns)
+                    {
+                        if (!_pendingSpawns.Add(chosenId))
+                            return;
+                    }
+
+                    if (chosen.budget < SoloNpcSeeder.MIN_NPC_BUDGET)
+                    {
+                        int delta = SoloNpcSeeder.TOPUP_NPC_BUDGET - chosen.budget;
+                        if (delta > 0)
+                        {
+                            var tx = da.Avatars.Transaction(uint.MaxValue, chosen.avatar_id, delta, 0);
+                            if (tx != null && tx.success)
+                                chosen.budget = SoloNpcSeeder.TOPUP_NPC_BUDGET;
+                        }
+                    }
+
+                    var rels = da.Relationships.GetOutgoing(chosenId);
+                    var jobinfo = da.Avatars.GetJobLevels(chosenId);
+                    var myRoomieLots = da.Roommates.GetAvatarsLots(chosenId);
+                    var myIgnored = da.Bookmarks.GetAvatarIgnore(chosenId);
+                    var user = da.Users.GetById(chosen.user_id);
+
+                    var state = _buildStateFromDb(chosen, user, rels, jobinfo, myRoomieLots, myIgnored);
+                    state.Permissions = VMTSOAvatarPermissions.Visitor;
+                    state.AvatarFlags &= ~(VMTSOAvatarFlags.CanBeRoommate | VMTSOAvatarFlags.Debug | VMTSOAvatarFlags.Mayor);
+                    state.AvatarFlags |= VMTSOAvatarFlags.SoloOfflineNpc;
+                    ClampArrivalMotives(state.MotiveData, _bgRng);
+
+                    _enqueueLotAction(() =>
+                    {
+                        bool spawned = false;
+                        try
+                        {
+                            if (lot == null || lot.Aborting || !IsCoopBotsEnabled() || !_coopCoordinator.HasActiveSession)
+                                return;
+                            if (lot.GetAvatarByPersist(chosenId) != null)
+                                return;
+                            if (_coopCoordinator.AssignedBotCount >= _coopCoordinator.RequiredBots)
+                                return;
+
+                            _activeNpcs[chosenId] = new ActiveNpcRecord
+                            {
+                                AvatarId = chosenId,
+                                JoinedSimTick = _simTicksElapsed,
+                                PlannedLeaveSimTick = _simTicksElapsed + 30 * 600,
+                                LastDecisionSimTick = _simTicksElapsed,
+                                IdleSinceSimTick = _simTicksElapsed,
+                                NextDecisionSimTick = _simTicksElapsed + 60,
+                                GraceUntilSimTick = _simTicksElapsed + JOIN_GRACE_TICKS,
+                                LeaveRequested = false,
+                                IsTemporaryCoopBot = true,
+                            };
+
+                            lot.ForwardCommand(new VMNetSimJoinCmd
+                            {
+                                ActorUID = chosenId,
+                                AvatarState = state,
+                            });
+                            spawned = true;
+                            LOG.Info("Temporary coop bot '{0}' (id={1}) spawned for plugin 0x{2:X8} on lot {3}.",
+                                state.Name, chosenId, _coopCoordinator.ActivePluginId, _context.DbId);
+                        }
+                        finally
+                        {
+                            lock (_pendingSpawns) _pendingSpawns.Remove(chosenId);
+                            if (!spawned) _activeNpcs.Remove(chosenId);
+                        }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    LOG.Warn(ex, "LotNpcManager failed while spawning temporary coop bot for lot {0}.", _context.DbId);
+                    if (chosenId != 0)
+                    {
+                        lock (_pendingSpawns) _pendingSpawns.Remove(chosenId);
+                    }
+                }
+            });
+        }
+
+        private bool TryDispatchBotStationCleanup(
+            VM lot,
+            VMAvatar ava,
+            ActiveNpcRecord rec,
+            HashSet<short> protectedHumanObjIds)
+        {
+            short stationLeaderId = rec.LastWorkedStationLeaderId;
+            if (stationLeaderId == 0)
+                return false;
+
+            if (rec.StationCleanupAttempts >= MAX_STATION_CLEANUP_ATTEMPTS)
+            {
+                rec.LastWorkedStationLeaderId = 0;
+                _botOwnedStationLeaders.Remove(stationLeaderId);
+                return false;
+            }
+
+            var station = lot.GetObjectById(stationLeaderId);
+            if (station == null || station.Dead || station.Position == LotTilePos.OUT_OF_WORLD)
+            {
+                rec.LastWorkedStationLeaderId = 0;
+                _botOwnedStationLeaders.Remove(stationLeaderId);
+                return false;
+            }
+
+            uint? recordedOwner = _botOwnedStationLeaders.TryGetValue(stationLeaderId, out uint ownerId) ? ownerId : (uint?)null;
+            bool isHumanOwned = _humanOwnedStationLeaders.Contains(stationLeaderId);
+            bool isProtected = protectedHumanObjIds != null && protectedHumanObjIds.Contains(stationLeaderId);
+            bool isOccupied = station.GetFlag(VMEntityFlags.Occupied);
+            bool isBroken = IsObjectBroken(station);
+            uint botBudget = (ava.TSOState as VMTSOEntityState)?.Budget?.Value ?? 0;
+
+            if (!NpcAutonomyBrain.CanBotCleanStation(
+                IsCoopBotsEnabled(),
+                stationLeaderId,
+                ava.PersistID,
+                recordedOwner,
+                isHumanOwned,
+                isProtected,
+                isOccupied,
+                isBroken,
+                botBudget,
+                isSellAction: true))
+            {
+                if (isHumanOwned || !recordedOwner.HasValue || recordedOwner.Value != ava.PersistID)
+                {
+                    rec.LastWorkedStationLeaderId = 0;
+                }
+                return false;
+            }
+
+            // Collect the station itself, any slotted child items, and any nearby bot-owned crafted gnomes.
+            var candidates = new List<VMEntity> { station };
+            int slotCount = station.TotalSlots();
+            for (int s = 0; s < slotCount; s++)
+            {
+                var slotted = station.GetSlot(s);
+                if (slotted != null && !slotted.Dead && slotted is VMGameObject)
+                    candidates.Add(slotted);
+            }
+
+            foreach (var ent in lot.Entities)
+            {
+                if (ent is not VMGameObject go || go.Dead || go.Position == LotTilePos.OUT_OF_WORLD)
+                    continue;
+                uint g = (go.MasterDefinition ?? go.Object?.OBJ)?.GUID ?? 0;
+                if (g != GUID_CRAFTED_GNOME)
+                    continue;
+                if (go.TSOState is VMTSOObjectState tso && tso.OwnerID == ava.PersistID)
+                {
+                    int dx = go.Position.TileX - station.Position.TileX;
+                    int dy = go.Position.TileY - station.Position.TileY;
+                    if (dx * dx + dy * dy <= 16)
+                        candidates.Add(go);
+                }
+            }
+
+            VMEntity bestTarget = null;
+            VMPieMenuInteraction bestItem = null;
+            int bestScore = 0;
+
+            ulong savedSeed = lot.Context.RandomSeed;
+            var savedTemp = ava.Thread.TempRegisters;
+            var savedTempXL = ava.Thread.TempXL;
+            short savedHide = ava.ObjectData[(int)VMStackObjectVariable.HideInteraction];
+            try
+            {
+                for (int c = 0; c < candidates.Count; c++)
+                {
+                    var cand = candidates[c];
+                    if (cand == null || cand.Dead) continue;
+                    if (protectedHumanObjIds != null && protectedHumanObjIds.Contains(cand.ObjectID))
+                        continue;
+
+                    var menu = cand.GetPieMenu(lot, ava, false, false);
+                    if (menu == null) continue;
+                    for (int i = 0; i < menu.Count; i++)
+                    {
+                        var item = menu[i];
+                        if (item == null || item.IsTooltip) continue;
+                        int score = NpcAutonomyBrain.ScoreBotStationCleanupInteraction(item.Name);
+                        if (score <= 0) continue;
+
+                        bool isSell = score >= 100;
+                        if (!isSell && botBudget < SoloNpcSeeder.MIN_NPC_BUDGET)
+                            continue;
+
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestTarget = cand;
+                            bestItem = item;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                lot.Context.RandomSeed = savedSeed;
+                ava.Thread.TempRegisters = savedTemp;
+                ava.Thread.TempXL = savedTempXL;
+                ava.ObjectData[(int)VMStackObjectVariable.HideInteraction] = savedHide;
+            }
+
+            if (bestTarget == null || bestItem == null)
+            {
+                rec.LastWorkedStationLeaderId = 0;
+                _botOwnedStationLeaders.Remove(stationLeaderId);
+                return false;
+            }
+
+            rec.StationCleanupAttempts++;
+            rec.NextStationCleanupSimTick = _simTicksElapsed + STATION_CLEANUP_RETRY_COOLDOWN_TICKS;
+            rec.IdleSinceSimTick = -1;
+            rec.NextDecisionSimTick = _simTicksElapsed + 180;
+            rec.PendingTargetLeaderObjId = bestTarget.ObjectID;
+            rec.PendingTargetUntilSimTick = _simTicksElapsed + 120;
+
+            lot.ForwardCommand(new VMNetInteractionCmd
+            {
+                ActorUID = ava.PersistID,
+                CalleeID = bestTarget.ObjectID,
+                Interaction = bestItem.ID,
+                Param0 = bestItem.Param0,
+                Global = bestItem.Global,
+            });
+            LOG.Info("Bot '{0}' (id={1}) cleaning own station work: '{2}' on obj {3} (station={4}, attempt={5}).",
+                ava.Name, ava.PersistID, bestItem.Name, bestTarget.ObjectID, stationLeaderId, rec.StationCleanupAttempts);
+            return true;
         }
 
         private void DispatchResidentMaintenanceCmd(
