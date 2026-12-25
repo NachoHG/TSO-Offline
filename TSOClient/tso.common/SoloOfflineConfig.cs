@@ -36,6 +36,12 @@ namespace FSO.Common
         [JsonProperty("npcVisitDurationMinutes")]
         public int NpcVisitDurationMinutes { get; set; } = 240;
 
+        [JsonProperty("npcAllowSocialInit")]
+        public bool NpcAllowSocialInit { get; set; } = true;
+
+        [JsonProperty("enablePlayerFreeWill")]
+        public bool EnablePlayerFreeWill { get; set; } = true;
+
         public SoloOfflineConfig Clone()
         {
             return new SoloOfflineConfig
@@ -49,6 +55,8 @@ namespace FSO.Common
                 MaxNpcsOnResidentialLot = MaxNpcsOnResidentialLot,
                 MaxNpcsOnCommunityLot = MaxNpcsOnCommunityLot,
                 NpcVisitDurationMinutes = NpcVisitDurationMinutes,
+                NpcAllowSocialInit = NpcAllowSocialInit,
+                EnablePlayerFreeWill = EnablePlayerFreeWill,
             };
         }
     }

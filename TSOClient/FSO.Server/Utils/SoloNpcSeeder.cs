@@ -139,7 +139,9 @@ namespace FSO.Server.Utils
                 return null;
             }
 
-            var existing = da.Avatars.GetByUserId(sysUser.user_id);
+            var existing = da.Avatars.GetByUserId(sysUser.user_id)
+                .Where(x => x.shard_id == shardId)
+                .ToList();
             if (existing.Count >= targetCount)
             {
                 return sysUser.user_id;
@@ -300,16 +302,30 @@ namespace FSO.Server.Utils
             return result;
         }
 
+        private static bool HasPresetNameOrVariant(HashSet<string> existingNames, string presetName)
+        {
+            if (existingNames.Contains(presetName))
+                return true;
+
+            string prefix = presetName + " ";
+            foreach (var name in existingNames)
+            {
+                if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         private static NpcPreset BuildPreset(int index, HashSet<string> existingNames)
         {
-            if (index < BasePresets.Length && !existingNames.Contains(BasePresets[index].Name))
+            if (index < BasePresets.Length && !HasPresetNameOrVariant(existingNames, BasePresets[index].Name))
             {
                 return BasePresets[index];
             }
 
             foreach (var preset in BasePresets)
             {
-                if (!existingNames.Contains(preset.Name))
+                if (!HasPresetNameOrVariant(existingNames, preset.Name))
                     return preset;
             }
 

@@ -73,7 +73,13 @@ namespace FSO.SimAntics.Primitives
                         if (interaction.InteractionResult == -1) interaction.InteractionResult = 0;
                         else interaction.ResultCheckCounter++;
 
-                        if (interaction.InteractionResult > 0 || interaction.ResultCheckCounter < 30 * 10)
+                        int resultTimeoutTicks = 30 * 10;
+                        if (context.VM.TSOState != null && context.VM.TSOState.Flags.HasFlag(VMTSOLotStateFlags.SoloOffline))
+                        {
+                            resultTimeoutTicks = 30 * 25 * Math.Max(1, context.VM.SpeedMultiplier);
+                        }
+
+                        if (interaction.InteractionResult > 0 || interaction.ResultCheckCounter < resultTimeoutTicks)
                             context.Thread.TempRegisters[0] = interaction.InteractionResult; //0=waiting, 1=reject, 2=accept, 3=timeout
                         else context.Thread.TempRegisters[0] = 3;
                     } else
