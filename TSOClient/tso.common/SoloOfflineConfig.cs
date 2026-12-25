@@ -21,6 +21,21 @@ namespace FSO.Common
         [JsonProperty("autoPauseInBuyBuild")]
         public bool AutoPauseInBuyBuild { get; set; } = true;
 
+        [JsonProperty("enableNpcNeighbors")]
+        public bool EnableNpcNeighbors { get; set; } = true;
+
+        [JsonProperty("npcCatalogSize")]
+        public int NpcCatalogSize { get; set; } = 8;
+
+        [JsonProperty("maxNpcsOnResidentialLot")]
+        public int MaxNpcsOnResidentialLot { get; set; } = 2;
+
+        [JsonProperty("maxNpcsOnCommunityLot")]
+        public int MaxNpcsOnCommunityLot { get; set; } = 4;
+
+        [JsonProperty("npcVisitDurationMinutes")]
+        public int NpcVisitDurationMinutes { get; set; } = 240;
+
         public SoloOfflineConfig Clone()
         {
             return new SoloOfflineConfig
@@ -29,6 +44,11 @@ namespace FSO.Common
                 EnableSpeedControls = EnableSpeedControls,
                 DisableMultiplayerTimeouts = DisableMultiplayerTimeouts,
                 AutoPauseInBuyBuild = AutoPauseInBuyBuild,
+                EnableNpcNeighbors = EnableNpcNeighbors,
+                NpcCatalogSize = NpcCatalogSize,
+                MaxNpcsOnResidentialLot = MaxNpcsOnResidentialLot,
+                MaxNpcsOnCommunityLot = MaxNpcsOnCommunityLot,
+                NpcVisitDurationMinutes = NpcVisitDurationMinutes,
             };
         }
     }

@@ -127,6 +127,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private Queue<Action> LotThreadActions = new Queue<Action>();
 
         private LiveSurroundLotConnection SurroundConnection;
+        private LotNpcManager NpcManager;
         private int HollowFrequency = 0;
         private int HollowChangeCount;
         private HashSet<uint> FreeRoamLeaving = [];
@@ -827,6 +828,33 @@ namespace FSO.Server.Servers.Lot.Domain
 
             avatars = new List<VMEntity>(Lot.Entities.Where(x => x is VMAvatar && (x.PersistID != 0 || (!(x as VMAvatar).IsPet))));
             foreach (var avatar in avatars) avatar.Delete(true, Lot.Context);
+
+            // Defensive cleanup for periodic SaveRing() snapshots or abrupt shutdown reloads:
+            // ensure no persistent NPC/player avatars or orphaned navigation helpers remain in the VM.
+            var leftoverPersistAvatars = Lot.Entities
+                .OfType<VMAvatar>()
+                .Where(x => x.PersistID != 0)
+                .ToList();
+            foreach (var ava in leftoverPersistAvatars)
+            {
+                try { Lot.EODHost?.ForceDisconnect(ava); } catch { }
+                uint pid = ava.PersistID;
+                ava.Delete(true, Lot.Context);
+                Lot.Context.ObjectQueries.RemoveAvatarPersist(pid);
+            }
+
+            foreach (var pid in Lot.Context.ObjectQueries.AvatarsByPersist.Keys.ToList())
+            {
+                Lot.Context.ObjectQueries.RemoveAvatarPersist(pid);
+            }
+
+            var orphanedHelpers = Lot.Entities
+                .Where(x => x.Object?.OBJ?.GUID == 0x000007C4 || x.Object?.OBJ?.GUID == 0x3929AADC)
+                .ToList();
+            foreach (var helper in orphanedHelpers)
+            {
+                helper.Delete(true, Lot.Context);
+            }
         }
 
         public void BlueprintReset()
@@ -917,6 +945,26 @@ namespace FSO.Server.Servers.Lot.Domain
             Lot.OnChatEvent += Lot_OnChatEvent;
             Lot.OnGenericVMEvent += Lot_OnGenericVMEvent;
             Lot.Init();
+
+            NpcManager ??= new LotNpcManager(
+                DAFactory,
+                Host,
+                Config,
+                Context,
+                LotPersist,
+                JobLot,
+                TransientLot,
+                UnownedLot,
+                StateFromDB,
+                SaveAvatars,
+                action =>
+                {
+                    lock (LotThreadActions)
+                    {
+                        LotThreadActions.Enqueue(action);
+                    }
+                });
+            NpcManager.OnLotReloaded();
 
             bool isNew = false;
             bool archiveOldSave = LotPersist.ArchiveFlags.HasFlag(LotArchiveFlags.ArchiveFromOldSave);
@@ -1324,6 +1372,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 {
                     bool soloOffline = IsSoloOffline;
                     bool noRemainingUsers = ClientCount == 0;
+                    int simTicksAdvanced = 0;
                     lastTick++;
 
                     if (soloOffline) UpdateSoloOfflineState();
@@ -1337,6 +1386,7 @@ namespace FSO.Server.Servers.Lot.Domain
                         try
                         {
                             Lot.Tick();
+                            if (Lot.SpeedMultiplier > 0) simTicksAdvanced++;
                         }
                         catch (Exception e)
                         {
@@ -1384,6 +1434,7 @@ namespace FSO.Server.Servers.Lot.Domain
                                     try
                                     {
                                         Lot.Tick();
+                                        if (Lot.SpeedMultiplier > 0) simTicksAdvanced++;
                                     }
                                     catch (Exception e)
                                     {
@@ -1575,6 +1626,8 @@ namespace FSO.Server.Servers.Lot.Domain
                         }
                     }
 
+                    NpcManager?.Tick(Lot, ClientCount, IsSpectatorMode, simTicksAdvanced);
+
                     Queue<Action> lotActions = null;
                     lock (LotThreadActions) {
                         if (LotThreadActions.Count > 0)
@@ -1735,6 +1788,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
             LotSaveTicker = LOT_SAVE_PERIOD;
             AvatarSaveTicker = AVATAR_SAVE_PERIOD;
+            NpcManager?.OnLotReloaded();
 
             LotActive.Set();
         }
@@ -1761,6 +1815,7 @@ namespace FSO.Server.Servers.Lot.Domain
             VMDriver.Transitioning = false;
 
             VMDriver.RejoinClients(Lot, VMTSOAvatarFlags.Spectator);
+            NpcManager?.OnLotReloaded();
             Lot.SignalChatEvent(new VMChatEvent(null, VMChatEventType.Generic, "Lot transitioned to spectator mode."));
             LotActive.Set();
         }
@@ -1833,6 +1888,7 @@ namespace FSO.Server.Servers.Lot.Domain
             foreach (var obj in Lot.Context.ObjectQueries.Avatars)
             {
                 var ava = obj as VMAvatar;
+                if (ava == null || (NpcManager != null && NpcManager.IsNpc(ava.PersistID))) continue;
 
                 var lastStack = ava.Thread.Stack.LastOrDefault();
 
@@ -2086,6 +2142,11 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 ClientCount++;
                 UpdateSoloOfflineState();
+                int newClientCountJoin = ClientCount;
+                lock (LotThreadActions)
+                {
+                    LotThreadActions.Enqueue(() => NpcManager?.OnHumanCountChanged(Lot, newClientCountJoin));
+                }
                 var avatar = da.Avatars.Get(session.AvatarId);
                 var rels = da.Relationships.GetOutgoing(session.AvatarId);
                 var jobinfo = da.Avatars.GetJobLevels(session.AvatarId);
@@ -2542,6 +2603,14 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
                 try
                 {
+                    NpcManager?.DespawnAllForShutdown(Lot);
+                }
+                catch (Exception e)
+                {
+                    LOG.Warn(e, "Failed to despawn NPC neighbors during shutdown on lot " + Context.DbId);
+                }
+                try
+                {
                     ReturnInvalidObjects();
                 }
                 catch (Exception e) { }
@@ -2596,6 +2665,11 @@ namespace FSO.Server.Servers.Lot.Domain
             VMDriver.DisconnectClient(session.AvatarId);
             ClientCount--;
             UpdateSoloOfflineState();
+            int newClientCountLeave = ClientCount;
+            lock (LotThreadActions)
+            {
+                LotThreadActions.Enqueue(() => NpcManager?.OnHumanCountChanged(Lot, newClientCountLeave));
+            }
         }
 
         public void AvatarRefresh(IVoltronSession session)

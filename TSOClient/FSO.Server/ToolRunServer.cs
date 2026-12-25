@@ -157,6 +157,21 @@ namespace FSO.Server
                 }
             }
 
+            if (Config.Archive != null && Config.Archive.IsSoloOffline && (Config.Archive.SoloOffline?.EnableNpcNeighbors ?? true))
+            {
+                try
+                {
+                    int shardId = (Config.Services?.Cities != null && Config.Services.Cities.Count > 0)
+                        ? Config.Services.Cities[0].ID
+                        : 1;
+                    SoloNpcSeeder.EnsureSeeded(Kernel.Get<IDAFactory>(), Content.Content.Get(), shardId, Config.Archive);
+                }
+                catch (Exception e)
+                {
+                    LOG.Warn($"Unable to seed Solo Offline NPC neighbors.", e);
+                }
+            }
+
             if (Config.Services.UserApi != null &&
                 Config.Services.UserApi.Enabled)
             {

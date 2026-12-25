@@ -102,7 +102,19 @@ namespace FSO.Client.UI.Screens
                 if (controller == null || controller.Mode != Regulators.CityConnectionMode.ARCHIVE) return false;
                 if (!controller.ArchiveConfig.HasFlag(Common.ArchiveConfigFlags.SoloOffline)) return false;
                 if (vm.TSOState == null || !vm.TSOState.Flags.HasFlag(SimAntics.Model.TSOPlatform.VMTSOLotStateFlags.SoloOffline)) return false;
-                if (vm.Context?.ObjectQueries?.AvatarsByPersist != null && vm.Context.ObjectQueries.AvatarsByPersist.Count > 1) return false;
+                if (vm.Context?.ObjectQueries?.AvatarsByPersist != null)
+                {
+                    int humanCount = 0;
+                    foreach (var ava in vm.Context.ObjectQueries.AvatarsByPersist.Values)
+                    {
+                        if (ava?.TSOState is SimAntics.Model.TSOPlatform.VMTSOAvatarState tsoAva
+                            && tsoAva.Flags.HasFlag(SimAntics.Model.TSOPlatform.VMTSOAvatarFlags.SoloOfflineNpc))
+                        {
+                            continue;
+                        }
+                        if (++humanCount > 1) return false;
+                    }
+                }
                 return true;
             }
         }

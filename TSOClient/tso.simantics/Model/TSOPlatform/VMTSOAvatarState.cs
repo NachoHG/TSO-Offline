@@ -130,5 +130,10 @@ namespace FSO.SimAntics.Model.TSOPlatform
         /// Can use debug interactions. Tends to be set on moderators/administrators, but archive mode can enforce extra rules.
         /// </summary>
         Debug = 16,
+
+        /// <summary>
+        /// Server-controlled autonomous NPC neighbor in SoloOffline mode (not a human TCP client).
+        /// </summary>
+        SoloOfflineNpc = 32,
     }
 }
