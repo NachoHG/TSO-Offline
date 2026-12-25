@@ -1422,7 +1422,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return false;
         }
 
-        private static bool IsCookingOrFoodObject(VMEntity obj)
+        internal static bool IsCookingOrFoodObject(VMEntity obj)
         {
             if (obj == null) return false;
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
@@ -1459,7 +1459,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return 1.0f;
         }
 
-        private static string NormalizeInteractionName(string rawName)
+        internal static string NormalizeInteractionName(string rawName)
         {
             if (string.IsNullOrWhiteSpace(rawName))
                 return string.Empty;
@@ -1590,7 +1590,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return false;
         }
 
-        private static string GetObjectSearchText(VMEntity obj)
+        internal static string GetObjectSearchText(VMEntity obj)
         {
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
             string name = obj.ToString() ?? "";
@@ -1599,7 +1599,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return $"{name} {label} {file}".ToLowerInvariant();
         }
 
-        private static bool IsBedObject(VMEntity obj)
+        internal static bool IsBedObject(VMEntity obj)
         {
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
             if (objDef == null || objDef.RatingEnergy <= 0)
@@ -1609,7 +1609,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return text.Contains("bed") || text.Contains("cot") || text.Contains("bunk");
         }
 
-        private static bool IsShowerOrBathtub(VMEntity obj)
+        internal static bool IsShowerOrBathtub(VMEntity obj)
         {
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
             string text = GetObjectSearchText(obj);

@@ -1,4 +1,6 @@
 using FSO.Common.Enum;
+using FSO.Files.Formats.IFF.Chunks;
+using FSO.LotView.Model;
 using FSO.Server.Database.DA;
 using FSO.Server.Database.DA.Avatars;
 using FSO.Server.Database.DA.Lots;
@@ -8,6 +10,7 @@ using FSO.Server.Database.DA.Users;
 using FSO.Server.Protocol.Gluon.Model;
 using FSO.Server.Utils;
 using FSO.SimAntics;
+using FSO.SimAntics.Engine;
 using FSO.SimAntics.Model;
 using FSO.SimAntics.Model.TSOPlatform;
 using FSO.SimAntics.NetPlay.Model;
@@ -61,6 +64,61 @@ namespace FSO.Server.Servers.Lot.Domain
         private const long PENDING_TARGET_HOLD_TICKS = 45;
         private const double BRAIN_EVAL_MIN_REAL_MS = 300.0;
 
+        // Phase 3B: Ask resident for Group Meal & automatic resident lot maintenance
+        private const long ASK_FOOD_COOLDOWN_TICKS = 30 * 8;
+        private const long ASK_FOOD_ANNOUNCE_TIMEOUT_TICKS = 30 * 180;
+        private const long MAINTENANCE_FIRST_SCAN_DELAY_TICKS = 300;   // ~2 TSO sim min (~10 s real at 1x)
+        private const long MAINTENANCE_SCAN_INTERVAL_TICKS = 600;      // 4 TSO sim minutes
+        private const double MAINTENANCE_SCAN_MIN_REAL_SECONDS = 4.0;
+        private const long SERVICE_CALL_COOLDOWN_TICKS = 150 * 60;     // 60 TSO sim minutes
+        private const long DIRECT_MAINT_COOLDOWN_TICKS = 150 * 15;     // 15 TSO sim minutes
+        private const int MAX_MAINTENANCE_SCAN_OBJECTS = 120;
+
+        private const uint GUID_NPC_CONTROLLER = 0x70F69082;
+        private const uint GUID_NPC_MAID = 0xC61931DC;
+        private const uint GUID_NPC_REPAIRMAN = 0x565AA54B;
+        private const uint GUID_NPC_GARDENER = 0xD62B91B4;
+        private const uint GUID_PHONE_TABLE = 0x86E0BBB5;
+        private const uint GUID_PHONE_WALL = 0x6B264238;
+        private const uint GUID_ASH = 0x63416BA1;
+        private const uint GUID_ROACHES = 0x4415A98E;
+        private const uint GUID_TRASH_PILE = 0x7F907075;
+
+        private static readonly HashSet<uint> KnownFoodGuids =
+        [
+            0x15866694, // Food - Regular Group Meal
+            0xA9FE9873, // Food - BBQ Group
+            0x626DCAF8, // Food - Unleashed Group Dinner
+            0xBF62F653, // Food - Regular Meal
+            0x500DC12B, // Food - Light Meal
+            0x543BE3FE, // Food - Pizza Box
+            0xD4EAB5F6, // Food - Pizza Slice
+            0x96ECF350, // Food - Fruit Cake
+            0xD6905815, // Food - Fruitcake Slice
+            0xF301E375, // Food - Bag of Chips
+            0xAD005D05, // Food - Chocolates
+            0x8816C7C2, // Food - BBQ Single
+            0x624F9A65, // Food - Unleashed Regular Meal
+            0x62F8EF2A, // Food - Unleashed Light Meal
+            0x6290FE90, // Food - Unleashed BBQ Single
+            0x621EB5C2, // Food - Unleashed Cajun Shrimp
+            0x62C098A7, // Food - Unleashed Pastry
+            0x8E3520BD, // Buffet Table
+        ];
+
+        private static readonly HashSet<string> KnownFoodFilenames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "food.iff",
+            "foodunleashed.iff",
+            "turkey.iff",
+            "birthdaycake.iff",
+            "weddingcake.iff",
+            "icecream.iff",
+            "buffettable.iff",
+            "buffettablevacation.iff",
+            "oj-rest-food.iff",
+        };
+
         private sealed class ActiveNpcRecord
         {
             public uint AvatarId;
@@ -75,6 +133,11 @@ namespace FSO.Server.Servers.Lot.Domain
             public bool LateNightCurfew;
             public bool LeaveRequested;
             public bool IsLotResident;
+            public bool PendingFoodReadyAnnouncement;
+            public long PendingFoodRequestedSimTick;
+            public long PendingFoodExpiresSimTick;
+            public bool SawResidentCooking;
+            public HashSet<short> FoodObjIdsBeforeCook;
         }
 
         private readonly IDAFactory _daFactory;
@@ -94,6 +157,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private readonly Dictionary<uint, ResidentOutfitSnapshot> _residentOutfitSnapshots = new();
         private readonly Dictionary<short, long> _humanRecentObjectsUntilTick = new();
         private readonly Dictionary<uint, long> _recentlyDepartedUntilTick = new();
+        private readonly Dictionary<uint, long> _askFoodCooldownUntilTick = new();
         private readonly NpcAutonomyBrain _brain = new();
         private readonly Random _rng = new();
         private readonly Random _bgRng = new();
@@ -118,6 +182,15 @@ namespace FSO.Server.Servers.Lot.Domain
         private int _roundRobinIndex;
         private uint? _cachedSystemUserId;
         private bool _loggedQuietHours;
+        private long _nextMaintenanceScanSimTick = MAINTENANCE_FIRST_SCAN_DELAY_TICKS;
+        private long _lastMaintenanceScanRealTs;
+        private long _repairServiceCooldownUntilTick;
+        private long _maidServiceCooldownUntilTick;
+        private long _gardenerServiceCooldownUntilTick;
+        private long _directRepairCooldownUntilTick;
+        private long _directCleanCooldownUntilTick;
+        private long _directGardenCooldownUntilTick;
+        private bool _ownerBudgetGuardChecked;
 
         public LotNpcManager(
             IDAFactory daFactory,
@@ -180,6 +253,12 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             return IsNpcNeighborsMasterEnabled()
                 && (_config.Archive?.SoloOffline?.EnableLotOwnerNpcs ?? true);
+        }
+
+        private bool IsResidentLotMaintenanceEnabled()
+        {
+            return IsLotOwnerNpcsEnabled()
+                && (_config.Archive?.SoloOffline?.EnableResidentLotMaintenance ?? true);
         }
 
         private bool IsPlayerFreeWillEnabled()
@@ -476,10 +555,30 @@ namespace FSO.Server.Servers.Lot.Domain
                             _brain.HandleReactiveState(lot, ava, _simTicksElapsed, IsNpc);
                         }
                     }
+
+                    UpdatePendingFoodAnnouncements(lot, humanAvatar);
                 }
             }
 
             if (_activeNpcs.Count == 0) return;
+
+            // Periodic resident lot maintenance (Hire Repairman / Maid / Gardener, or direct fallback).
+            if (IsResidentLotMaintenanceEnabled()
+                && _simTicksElapsed >= _nextMaintenanceScanSimTick
+                && !(isResidential && residentialLateNight))
+            {
+                long maintNowTs = Stopwatch.GetTimestamp();
+                double maintElapsedSec = _lastMaintenanceScanRealTs == 0
+                    ? MAINTENANCE_SCAN_MIN_REAL_SECONDS
+                    : (maintNowTs - _lastMaintenanceScanRealTs) / (double)Stopwatch.Frequency;
+                if (maintElapsedSec >= MAINTENANCE_SCAN_MIN_REAL_SECONDS)
+                {
+                    _nextMaintenanceScanSimTick = _simTicksElapsed + MAINTENANCE_SCAN_INTERVAL_TICKS;
+                    _lastMaintenanceScanRealTs = maintNowTs;
+                    if (TryRunResidentLotMaintenance(lot, currentHour))
+                        return;
+                }
+            }
 
             // Throttled autonomy evaluation: max 1 NPC per cycle and >= 300ms real time apart.
             long nowTs = Stopwatch.GetTimestamp();
@@ -848,6 +947,24 @@ namespace FSO.Server.Servers.Lot.Domain
                             freshLot.lot_id, freshLot.name, freshLot.category, freshLot.owner_id ?? 0, string.Join(",", activeHumanIds));
                         _residentPoolExhausted = true;
                         return;
+                    }
+
+                    // Ensure the lot owner's DB budget is topped up once per visited lot so service NPC
+                    // billing (FromLotOwnerToMaxis) never triggers Repo or SQLite's budget < 0 trigger.
+                    if (!_ownerBudgetGuardChecked && freshLot.owner_id.HasValue && freshLot.owner_id.Value > 0)
+                    {
+                        _ownerBudgetGuardChecked = true;
+                        uint ownerId = freshLot.owner_id.Value;
+                        if (da.AvatarClaims.GetByAvatarID(ownerId) == null)
+                        {
+                            var ownerAva = da.Avatars.Get(ownerId);
+                            if (ownerAva != null && ownerAva.budget < SoloNpcSeeder.MIN_NPC_BUDGET)
+                            {
+                                int ownerDelta = SoloNpcSeeder.MIN_NPC_BUDGET - ownerAva.budget;
+                                if (ownerDelta > 0)
+                                    da.Avatars.Transaction(uint.MaxValue, ownerId, ownerDelta, 0);
+                            }
+                        }
                     }
 
                     var orderedCandidateIds = new List<uint>();
@@ -1406,6 +1523,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
             _humanRecentObjectsUntilTick.Clear();
             _recentlyDepartedUntilTick.Clear();
+            _askFoodCooldownUntilTick.Clear();
             _humanAvatarId = 0;
             _humanIdleSinceSimTick = -1;
             _humanIdleSinceRealTs = 0;
@@ -1417,6 +1535,15 @@ namespace FSO.Server.Servers.Lot.Domain
             _residentSpawnInFlight = false;
             _residentPoolExhausted = false;
             _loggedQuietHours = false;
+            _nextMaintenanceScanSimTick = _simTicksElapsed + MAINTENANCE_FIRST_SCAN_DELAY_TICKS;
+            _lastMaintenanceScanRealTs = 0;
+            _repairServiceCooldownUntilTick = 0;
+            _maidServiceCooldownUntilTick = 0;
+            _gardenerServiceCooldownUntilTick = 0;
+            _directRepairCooldownUntilTick = 0;
+            _directCleanCooldownUntilTick = 0;
+            _directGardenCooldownUntilTick = 0;
+            _ownerBudgetGuardChecked = false;
             _brain.ClearAll();
             _nextResidentSpawnSimTick = _simTicksElapsed + RESIDENT_FIRST_SPAWN_DELAY_TICKS;
             _nextSpawnSimTick = _simTicksElapsed + FIRST_SPAWN_DELAY_TICKS;
@@ -1441,6 +1568,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
             _humanRecentObjectsUntilTick.Clear();
             _recentlyDepartedUntilTick.Clear();
+            _askFoodCooldownUntilTick.Clear();
             _humanIdleSinceSimTick = -1;
             _humanIdleSinceRealTs = 0;
             _pendingFreeWillCalleeId = 0;
@@ -1448,7 +1576,19 @@ namespace FSO.Server.Servers.Lot.Domain
             _pendingFreeWillUntilSimTick = 0;
             _activeFreeWillActionUid = 0;
             _loggedQuietHours = false;
+            _nextMaintenanceScanSimTick = _simTicksElapsed + MAINTENANCE_FIRST_SCAN_DELAY_TICKS;
+            _lastMaintenanceScanRealTs = 0;
+            _repairServiceCooldownUntilTick = 0;
+            _maidServiceCooldownUntilTick = 0;
+            _gardenerServiceCooldownUntilTick = 0;
+            _directRepairCooldownUntilTick = 0;
+            _directCleanCooldownUntilTick = 0;
+            _directGardenCooldownUntilTick = 0;
+            _ownerBudgetGuardChecked = false;
             _brain.ClearAll();
+
+            // Clean up any active native TSO service NPCs (PersistID == 0) before SaveRing().
+            CleanupServiceNpcsForShutdown(lot);
 
             if (ids.Count == 0)
             {
@@ -1498,6 +1638,983 @@ namespace FSO.Server.Servers.Lot.Domain
                     LOG.Warn(ex, "Failed to remove NPC avatar {0} during shutdown on lot {1}.", ava.PersistID, _context.DbId);
                 }
             }
+        }
+
+        private void CleanupServiceNpcsForShutdown(VM lot)
+        {
+            if (lot?.Entities == null) return;
+            var serviceNpcs = lot.Entities
+                .OfType<VMAvatar>()
+                .Where(a => a.PersistID == 0 && !a.Dead && IsNativeServiceNpcGuid(a.Object?.OBJ?.GUID ?? 0))
+                .ToList();
+            for (int i = 0; i < serviceNpcs.Count; i++)
+            {
+                try
+                {
+                    serviceNpcs[i].Delete(true, lot.Context);
+                }
+                catch (Exception ex)
+                {
+                    LOG.Warn(ex, "Failed to remove service NPC during shutdown on lot {0}.", _context.DbId);
+                }
+            }
+        }
+
+        private static bool IsNativeServiceNpcGuid(uint guid)
+        {
+            return guid == GUID_NPC_MAID || guid == GUID_NPC_REPAIRMAN || guid == GUID_NPC_GARDENER;
+        }
+
+        private static bool IsPhoneObject(VMEntity entity)
+        {
+            uint guid = (entity?.MasterDefinition ?? entity?.Object?.OBJ)?.GUID ?? 0;
+            return guid == GUID_PHONE_TABLE || guid == GUID_PHONE_WALL;
+        }
+
+        private static void SendNpcChatBubble(VM lot, uint actorUid, string message)
+        {
+            lot.ForwardCommand(new VMNetChatCmd
+            {
+                ActorUID = actorUid,
+                ChannelID = 0,
+                Message = message,
+                Verified = true,
+            });
+        }
+
+        private static bool IsKnownFoodOrBuffetObject(VMEntity entity)
+        {
+            if (entity == null) return false;
+            uint guid = (entity.MasterDefinition ?? entity.Object?.OBJ)?.GUID ?? 0;
+            if (guid != 0 && KnownFoodGuids.Contains(guid))
+                return true;
+
+            string file = entity.Object?.Resource?.MainIff?.Filename;
+            return !string.IsNullOrEmpty(file) && KnownFoodFilenames.Contains(file);
+        }
+
+        private static bool IsCookingOrNonFoodAppliance(VMEntity entity, string text)
+        {
+            if (IsKnownFoodOrBuffetObject(entity))
+                return false;
+
+            string file = (entity.Object?.Resource?.MainIff?.Filename ?? string.Empty).ToLowerInvariant();
+            if (file.StartsWith("bar.") || file.StartsWith("bars") || file.StartsWith("barbeach"))
+                return true;
+
+            return text.Contains("fridge")
+                || text.Contains("refrigerator")
+                || text.Contains("stove")
+                || text.Contains("oven")
+                || text.Contains("microwave")
+                || text.Contains("grill")
+                || text.Contains("sink")
+                || text.Contains("trash")
+                || text.Contains("dishwasher")
+                || text.Contains("coffee")
+                || text.Contains("vending")
+                || text.Contains("soda")
+                || text.Contains("snack")
+                || text.Contains("tiki bar")
+                || text.Contains("juice bar");
+        }
+
+        private static bool IsObjectBroken(VMEntity leader)
+        {
+            if (leader == null) return false;
+            if ((leader.MultitileGroup?.BaseObject?.TSOState as VMTSOObjectState)?.Broken == true)
+                return true;
+            if (leader.MultitileGroup?.Objects != null)
+            {
+                for (int i = 0; i < leader.MultitileGroup.Objects.Count; i++)
+                {
+                    if ((leader.MultitileGroup.Objects[i]?.TSOState as VMTSOObjectState)?.Broken == true)
+                        return true;
+                }
+            }
+            return (leader.TSOState as VMTSOObjectState)?.Broken == true;
+        }
+
+        private static HashSet<short> FindReadyFoodOnLot(VM lot, VMAvatar caller, out short firstObjId, out string firstActName)
+        {
+            var found = new HashSet<short>();
+            firstObjId = 0;
+            firstActName = null;
+            if (lot?.Entities == null || caller?.Thread == null)
+                return found;
+
+            var seenLeaders = new HashSet<short>();
+            ulong savedSeed = lot.Context.RandomSeed;
+            var savedTemp = caller.Thread.TempRegisters;
+            var savedTempXL = caller.Thread.TempXL;
+            short savedHide = caller.ObjectData[(int)VMStackObjectVariable.HideInteraction];
+
+            try
+            {
+                foreach (var ent in lot.Entities)
+                {
+                    if (ent is not VMGameObject || ent.Dead || ent.Position == LotTilePos.OUT_OF_WORLD)
+                        continue;
+                    if (ent.Container is VMAvatar)
+                        continue;
+
+                    var leader = ent.MultitileGroup?.GetInteractionGroupLeader(ent) ?? ent;
+                    if (leader == null || leader.Dead || leader.Container is VMAvatar || !seenLeaders.Add(leader.ObjectID))
+                        continue;
+                    if (leader is VMGameObject go && go.Disabled > 0)
+                        continue;
+                    if (IsObjectBroken(leader))
+                        continue;
+
+                    bool knownFood = IsKnownFoodOrBuffetObject(leader);
+                    string text = NpcAutonomyBrain.GetObjectSearchText(leader);
+                    if (!knownFood)
+                    {
+                        if (IsCookingOrNonFoodAppliance(leader, text))
+                            continue;
+
+                        var objDef = leader.MasterDefinition ?? leader.Object?.OBJ;
+                        bool looksLikeFood = (objDef != null && objDef.RatingHunger > 0)
+                            || text.Contains("food") || text.Contains("plate") || text.Contains("meal")
+                            || text.Contains("dish") || text.Contains("cake") || text.Contains("turkey")
+                            || text.Contains("pizza") || text.Contains("buffet") || text.Contains("salad")
+                            || text.Contains("soup") || text.Contains("chips") || text.Contains("shrimp")
+                            || text.Contains("pastry");
+                        if (!looksLikeFood)
+                            continue;
+                    }
+
+                    var menu = leader.GetPieMenu(lot, caller, false, false);
+                    if (menu == null) continue;
+                    for (int i = 0; i < menu.Count; i++)
+                    {
+                        var item = menu[i];
+                        if (item == null || item.IsTooltip) continue;
+                        string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
+                        if (string.IsNullOrEmpty(norm)) continue;
+                        if (norm.Contains("clean") || norm.Contains("throw") || norm.Contains("dispose")
+                            || norm.Contains("wash") || norm.Contains("feed") || norm.Contains("restock")
+                            || norm.Contains("sell") || norm.Contains("spoiled") || norm.Contains("cook")
+                            || norm.Contains("serve meal") || norm.Contains("group meal"))
+                            continue;
+
+                        if (norm == "eat" || norm.StartsWith("eat ")
+                            || norm.Contains("grab a plate") || norm.Contains("take a plate") || norm.Contains("have a plate")
+                            || norm.Contains("get a plate") || norm.Contains("serve yourself") || norm.Contains("grab plate")
+                            || norm.Contains("take slice") || norm.Contains("have a slice") || norm.Contains("get food"))
+                        {
+                            found.Add(leader.ObjectID);
+                            if (firstObjId == 0)
+                            {
+                                firstObjId = leader.ObjectID;
+                                firstActName = item.Name;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                lot.Context.RandomSeed = savedSeed;
+                caller.Thread.TempRegisters = savedTemp;
+                caller.Thread.TempXL = savedTempXL;
+                caller.ObjectData[(int)VMStackObjectVariable.HideInteraction] = savedHide;
+            }
+
+            return found;
+        }
+
+        private void UpdatePendingFoodAnnouncements(VM lot, VMAvatar humanAvatar)
+        {
+            foreach (var rec in _activeNpcs.Values)
+            {
+                if (!rec.PendingFoodReadyAnnouncement)
+                    continue;
+
+                if (rec.LeaveRequested || _simTicksElapsed >= rec.PendingFoodExpiresSimTick)
+                {
+                    rec.PendingFoodReadyAnnouncement = false;
+                    rec.FoodObjIdsBeforeCook = null;
+                    continue;
+                }
+
+                var resident = lot.GetAvatarByPersist(rec.AvatarId);
+                if (resident == null || resident.Dead || resident.KillTimeout != -1 || resident.Thread == null)
+                {
+                    rec.PendingFoodReadyAnnouncement = false;
+                    rec.FoodObjIdsBeforeCook = null;
+                    continue;
+                }
+
+                if (humanAvatar == null || humanAvatar.Thread == null)
+                    continue;
+
+                var active = resident.Thread.ActiveAction;
+                bool carryingFood = IsKnownFoodOrBuffetObject(resident.GetSlot(0));
+                bool isCookingNow = carryingFood;
+                if (!isCookingNow && active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle)
+                {
+                    string actNorm = NpcAutonomyBrain.NormalizeInteractionName(active.Name);
+                    if (NpcAutonomyBrain.IsCookingOrFoodObject(active.Callee)
+                        || actNorm.Contains("meal") || actNorm.Contains("serve") || actNorm.Contains("cook")
+                        || actNorm.Contains("grill") || actNorm.Contains("dinner") || actNorm.Contains("lunch")
+                        || actNorm.Contains("breakfast"))
+                    {
+                        isCookingNow = true;
+                    }
+                }
+
+                if (isCookingNow)
+                    rec.SawResidentCooking = true;
+
+                bool readyToCheck = !carryingFood
+                    && ((rec.SawResidentCooking && !isCookingNow)
+                        || (_simTicksElapsed - rec.PendingFoodRequestedSimTick) >= 90);
+                if (!readyToCheck)
+                    continue;
+
+                var readyNow = FindReadyFoodOnLot(lot, humanAvatar, out short firstObjId, out string firstActName);
+                bool foundNewFood = false;
+                short announcedObjId = firstObjId;
+                foreach (var id in readyNow)
+                {
+                    if (rec.FoodObjIdsBeforeCook == null || !rec.FoodObjIdsBeforeCook.Contains(id))
+                    {
+                        foundNewFood = true;
+                        announcedObjId = id;
+                        break;
+                    }
+                }
+
+                if (foundNewFood || (rec.SawResidentCooking && !isCookingNow && readyNow.Count > 0))
+                {
+                    rec.PendingFoodReadyAnnouncement = false;
+                    rec.FoodObjIdsBeforeCook = null;
+                    SendNpcChatBubble(lot, rec.AvatarId, "¡La comida está lista! Sírvete cuando quieras.");
+                    LOG.Info("Resident NPC '{0}' (id={1}) announced food ready on lot {2} (foodObj={3}, act='{4}').",
+                        resident.Name, rec.AvatarId, _context.DbId, announcedObjId, firstActName ?? "?");
+                }
+            }
+        }
+
+        private static bool IsResidentInterruptibleForMaintenance(
+            VMAvatar ava,
+            ActiveNpcRecord rec,
+            out bool isStrictlyIdle,
+            out VMQueuedAction actionToCancel)
+        {
+            isStrictlyIdle = false;
+            actionToCancel = null;
+            if (ava == null || ava.Dead || ava.KillTimeout != -1 || ava.Thread == null)
+                return false;
+            if (ava.GetMotiveData(VMMotive.SleepState) > 0)
+                return false;
+            if (ava.Thread.EODConnection != null || ava.Thread.BlockingState != null)
+                return false;
+            if (NpcAutonomyBrain.HasPendingIncomingSocial(ava))
+                return false;
+            if (rec != null && rec.PendingFoodReadyAnnouncement)
+                return false;
+
+            if (NpcAutonomyBrain.IsAvatarIdle(ava))
+            {
+                isStrictlyIdle = true;
+                return true;
+            }
+
+            var active = ava.Thread.ActiveAction;
+            if (active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle)
+            {
+                if (active.Callee is VMAvatar
+                    || IsPhoneObject(active.Callee)
+                    || NpcAutonomyBrain.IsCookingOrFoodObject(active.Callee)
+                    || (active.Callee != null && (NpcAutonomyBrain.IsBedObject(active.Callee)
+                        || NpcAutonomyBrain.IsShowerOrBathtub(active.Callee)
+                        || NpcAutonomyBrain.IsToiletObject(active.Callee))))
+                    return false;
+
+                string norm = NpcAutonomyBrain.NormalizeInteractionName(active.Name);
+                if (norm.Contains("repair") || norm.Contains("clean") || norm.Contains("mop")
+                    || norm.Contains("sweep") || norm.Contains("water") || norm.Contains("cook")
+                    || norm.Contains("serve") || norm.Contains("eat") || norm.Contains("sleep")
+                    || norm.Contains("nap") || norm.Contains("shower") || norm.Contains("bath")
+                    || norm.Contains("toilet") || norm.Contains("hire"))
+                    return false;
+
+                actionToCancel = active;
+            }
+
+            foreach (var q in ava.Thread.Queue)
+            {
+                if (q == null || q == active) continue;
+                if (q.Mode == VMQueueMode.Idle || q.Priority <= (short)VMQueuePriority.Idle) continue;
+                if (q.Callee is VMAvatar || IsPhoneObject(q.Callee) || NpcAutonomyBrain.IsCookingOrFoodObject(q.Callee))
+                    return false;
+            }
+
+            return actionToCancel != null;
+        }
+
+        public void HandleAskForFood(VM lot, uint callerUid, uint targetResidentUid)
+        {
+            if (lot == null || lot.Aborting || !IsLotOwnerNpcsEnabled())
+                return;
+
+            if (!_activeNpcs.TryGetValue(targetResidentUid, out var rec) || !rec.IsLotResident || rec.LeaveRequested)
+                return;
+
+            var resident = lot.GetAvatarByPersist(targetResidentUid);
+            var caller = lot.GetAvatarByPersist(callerUid);
+            if (resident == null || caller == null
+                || resident.Dead || caller.Dead
+                || resident.KillTimeout != -1 || caller.KillTimeout != -1
+                || resident.Thread == null || caller.Thread == null)
+                return;
+
+            if (_askFoodCooldownUntilTick.TryGetValue(targetResidentUid, out long cdUntil) && _simTicksElapsed < cdUntil)
+                return;
+            _askFoodCooldownUntilTick[targetResidentUid] = _simTicksElapsed + ASK_FOOD_COOLDOWN_TICKS;
+
+            // Case 1: Sleeping, already cooking, or busy with a non-interruptible activity.
+            if (resident.GetMotiveData(VMMotive.SleepState) > 0)
+            {
+                SendNpcChatBubble(lot, targetResidentUid, "Ahora estoy durmiendo, luego te preparo algo.");
+                LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: sleeping.", resident.Name, targetResidentUid);
+                return;
+            }
+
+            VMQueuedAction activeActionToCancel = null;
+            var active = resident.Thread.ActiveAction;
+            if (active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle)
+            {
+                if (NpcAutonomyBrain.IsCookingOrFoodObject(active.Callee))
+                {
+                    SendNpcChatBubble(lot, targetResidentUid, "Ya estoy preparando comida ahora mismo.");
+                    LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: already cooking '{2}'.", resident.Name, targetResidentUid, active.Name);
+                    return;
+                }
+                if (active.Callee is VMAvatar
+                    || IsPhoneObject(active.Callee)
+                    || (active.Callee != null && (NpcAutonomyBrain.IsBedObject(active.Callee)
+                        || NpcAutonomyBrain.IsShowerOrBathtub(active.Callee)
+                        || NpcAutonomyBrain.IsToiletObject(active.Callee))))
+                {
+                    SendNpcChatBubble(lot, targetResidentUid, "Dame un momento, estoy ocupado ahora mismo.");
+                    LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: busy on '{2}'.", resident.Name, targetResidentUid, active.Name);
+                    return;
+                }
+                string actNorm = NpcAutonomyBrain.NormalizeInteractionName(active.Name);
+                if (actNorm.Contains("repair") || actNorm.Contains("clean") || actNorm.Contains("mop") || actNorm.Contains("sweep") || actNorm.Contains("cook") || actNorm.Contains("serve"))
+                {
+                    SendNpcChatBubble(lot, targetResidentUid, "Dame un momento, estoy ocupado ahora mismo.");
+                    LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: busy doing '{2}'.", resident.Name, targetResidentUid, active.Name);
+                    return;
+                }
+                activeActionToCancel = active;
+            }
+
+            foreach (var q in resident.Thread.Queue)
+            {
+                if (q == null || q == active) continue;
+                if (q.Mode == VMQueueMode.Idle || q.Priority <= (short)VMQueuePriority.Idle) continue;
+                if (NpcAutonomyBrain.IsCookingOrFoodObject(q.Callee))
+                {
+                    SendNpcChatBubble(lot, targetResidentUid, "Ya estoy preparando comida ahora mismo.");
+                    LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: cooking already queued ('{2}').", resident.Name, targetResidentUid, q.Name);
+                    return;
+                }
+            }
+
+            // Case 2: Check if ready-to-eat food is already available on the lot.
+            var readyFoodIds = FindReadyFoodOnLot(lot, caller, out short readyObjId, out string readyActName);
+            if (readyFoodIds.Count > 0)
+            {
+                SendNpcChatBubble(lot, targetResidentUid, "¡Ya hay comida servida por ahí, sírvete!");
+                LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: ready food already available (obj={2}, act='{3}').",
+                    resident.Name, targetResidentUid, readyObjId, readyActName);
+                return;
+            }
+
+            // Case 3: Search for a fridge (preferred) or grill/buffet offering a Group Meal / Serve interaction.
+            bool hasAnyFridge = false;
+            VMEntity bestLeader = null;
+            VMPieMenuInteraction bestInteraction = null;
+            int bestScore = int.MinValue;
+            int bestDistSq = int.MaxValue;
+            var seenLeaders = new HashSet<short>();
+
+            ulong savedResSeed = lot.Context.RandomSeed;
+            var savedResTemp = resident.Thread.TempRegisters;
+            var savedResTempXL = resident.Thread.TempXL;
+            short savedResHide = resident.ObjectData[(int)VMStackObjectVariable.HideInteraction];
+            try
+            {
+                foreach (var ent in lot.Entities)
+                {
+                    if (ent is not VMGameObject || ent.Dead || ent.Position == LotTilePos.OUT_OF_WORLD)
+                        continue;
+
+                    var leader = ent.MultitileGroup?.GetInteractionGroupLeader(ent) ?? ent;
+                    if (leader == null || leader.Dead || !seenLeaders.Add(leader.ObjectID))
+                        continue;
+                    if (leader is VMGameObject go && go.Disabled > 0)
+                        continue;
+
+                    string text = NpcAutonomyBrain.GetObjectSearchText(leader);
+                    bool isFridge = text.Contains("fridge") || text.Contains("refrigerator");
+                    bool isFallbackCook = !isFridge && (text.Contains("grill") || text.Contains("barbecue") || text.Contains("bbq") || text.Contains("buffet"));
+                    if (isFridge) hasAnyFridge = true;
+                    if (!isFridge && !isFallbackCook)
+                        continue;
+
+                    if (IsObjectBroken(leader))
+                        continue;
+
+                    var menu = leader.GetPieMenu(lot, resident, false, false);
+                    if (menu == null) continue;
+
+                    int dx = leader.Position.TileX - resident.Position.TileX;
+                    int dy = leader.Position.TileY - resident.Position.TileY;
+                    int distSq = dx * dx + dy * dy;
+
+                    for (int i = 0; i < menu.Count; i++)
+                    {
+                        var item = menu[i];
+                        if (item == null || item.IsTooltip) continue;
+                        string full = (item.Name ?? string.Empty).ToLowerInvariant();
+                        if (string.IsNullOrWhiteSpace(full)) continue;
+                        if (full.Contains("single") || full.Contains("quick") || full.Contains("snack")
+                            || full.Contains("clean") || full.Contains("restock") || full.Contains("throw")
+                            || full.Contains("repair") || full.Contains("sell") || full.Contains("have maid")
+                            || full.Contains("have repairman") || full.Contains("have gardener") || full.Contains("serve yourself"))
+                            continue;
+
+                        int score = 0;
+                        if (full.Contains("group meal") || full.Contains("serve meal") || full.Contains("serve breakfast")
+                            || full.Contains("serve lunch") || full.Contains("serve dinner") || full.Contains("serve food")
+                            || full.Contains("family meal") || full.Contains("serve"))
+                        {
+                            score = 100;
+                        }
+                        else if (full.Contains("cook") || full.Contains("grill") || full.Contains("prepare")
+                            || full.Contains("make dinner") || full.Contains("make lunch") || full.Contains("make breakfast")
+                            || full.Contains("make meal"))
+                        {
+                            score = 50;
+                        }
+
+                        if (score == 0) continue;
+                        if (isFridge) score += 20;
+
+                        if (score > bestScore || (score == bestScore && distSq < bestDistSq))
+                        {
+                            bestScore = score;
+                            bestDistSq = distSq;
+                            bestLeader = leader;
+                            bestInteraction = item;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                lot.Context.RandomSeed = savedResSeed;
+                resident.Thread.TempRegisters = savedResTemp;
+                resident.Thread.TempXL = savedResTempXL;
+                resident.ObjectData[(int)VMStackObjectVariable.HideInteraction] = savedResHide;
+            }
+
+            if (bestLeader == null || bestInteraction == null)
+            {
+                SendNpcChatBubble(lot, targetResidentUid, hasAnyFridge
+                    ? "Ahora mismo no puedo cocinar aquí (falta cocina, encimera libre o está averiada)."
+                    : "No hay ninguna nevera ni cocina disponible en este solar.");
+                LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: no valid Group Meal option (hasFridge={2}).",
+                    resident.Name, targetResidentUid, hasAnyFridge);
+                return;
+            }
+
+            // Case 4: Accept and prepare Group Meal.
+            if (activeActionToCancel != null)
+            {
+                lot.ForwardCommand(new VMNetInteractionCancelCmd
+                {
+                    ActorUID = targetResidentUid,
+                    ActionUID = activeActionToCancel.UID,
+                });
+            }
+
+            rec.IdleSinceSimTick = -1;
+            rec.NextDecisionSimTick = _simTicksElapsed + 300;
+            rec.PendingTargetLeaderObjId = bestLeader.ObjectID;
+            rec.PendingTargetUntilSimTick = _simTicksElapsed + 180;
+            rec.PendingFoodReadyAnnouncement = true;
+            rec.PendingFoodRequestedSimTick = _simTicksElapsed;
+            rec.PendingFoodExpiresSimTick = _simTicksElapsed + ASK_FOOD_ANNOUNCE_TIMEOUT_TICKS;
+            rec.SawResidentCooking = false;
+            rec.FoodObjIdsBeforeCook = readyFoodIds;
+
+            SendNpcChatBubble(lot, targetResidentUid, "¡Claro! Ahora mismo preparo un Group Meal.");
+            lot.ForwardCommand(new VMNetInteractionCmd
+            {
+                ActorUID = targetResidentUid,
+                CalleeID = bestLeader.ObjectID,
+                Interaction = bestInteraction.ID,
+                Param0 = bestInteraction.Param0,
+                Global = bestInteraction.Global,
+            });
+            LOG.Info("Resident NPC '{0}' (id={1}) accepted AskForFood from {2}: '{3}' on obj {4}.",
+                resident.Name, targetResidentUid, callerUid, bestInteraction.Name, bestLeader.ObjectID);
+        }
+
+        private bool TryRunResidentLotMaintenance(VM lot, int currentHour)
+        {
+            // Two-pass resident selection: prefer idle resident (owner first), otherwise an
+            // interruptible resident doing casual leisure/skill work (never sleeping, cooking,
+            // bathroom, phone, social, or ongoing maintenance).
+            ActiveNpcRecord chosenRec = null;
+            VMAvatar resident = null;
+            VMQueuedAction actionToCancel = null;
+            bool chosenWasIdle = false;
+
+            ActiveNpcRecord busyRec = null;
+            VMAvatar busyResident = null;
+            VMQueuedAction busyActionToCancel = null;
+
+            VMAvatar ownerOnLot = lot.TSOState.OwnerID != 0 ? lot.GetAvatarByPersist(lot.TSOState.OwnerID) : null;
+
+            foreach (var rec in _activeNpcs.Values)
+            {
+                if (!rec.IsLotResident || rec.LeaveRequested) continue;
+                var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                if (!IsResidentInterruptibleForMaintenance(ava, rec, out bool isIdle, out var cancelAct))
+                    continue;
+
+                bool isOwner = ava.PersistID == lot.TSOState.OwnerID;
+                if (isIdle)
+                {
+                    if (isOwner || chosenRec == null)
+                    {
+                        chosenRec = rec;
+                        resident = ava;
+                        actionToCancel = null;
+                        chosenWasIdle = true;
+                        if (isOwner) break;
+                    }
+                }
+                else if (isOwner || busyRec == null)
+                {
+                    busyRec = rec;
+                    busyResident = ava;
+                    busyActionToCancel = cancelAct;
+                }
+            }
+
+            if (chosenRec == null && busyRec != null)
+            {
+                chosenRec = busyRec;
+                resident = busyResident;
+                actionToCancel = busyActionToCancel;
+                chosenWasIdle = false;
+            }
+
+            if (chosenRec == null || resident == null || resident.Thread == null)
+                return false;
+
+            uint residentBudget = (resident.TSOState as VMTSOEntityState)?.Budget?.Value ?? 0;
+            uint ownerBudget = ownerOnLot != null ? ((ownerOnLot.TSOState as VMTSOEntityState)?.Budget?.Value ?? 0) : uint.MaxValue;
+            bool budgetSafeForService = residentBudget >= SoloNpcSeeder.MIN_NPC_BUDGET
+                && ownerBudget >= SoloNpcSeeder.MIN_NPC_BUDGET;
+
+            // Check NPC Controller state (IMPORTANT: controller may be OUT_OF_WORLD!) and live service NPCs.
+            VMEntity npcController = null;
+            bool maidOnLot = false;
+            bool repairmanOnLot = false;
+            bool gardenerOnLot = false;
+            var phones = new List<VMEntity>();
+            var brokenObjects = new List<VMEntity>();
+            var seenLeaders = new HashSet<short>();
+
+            foreach (var ent in lot.Entities)
+            {
+                if (ent == null || ent.Dead) continue;
+
+                if (ent is VMAvatar ava)
+                {
+                    if (ava.PersistID == 0)
+                    {
+                        uint g = ava.Object?.OBJ?.GUID ?? 0;
+                        if (g == GUID_NPC_MAID) maidOnLot = true;
+                        else if (g == GUID_NPC_REPAIRMAN) repairmanOnLot = true;
+                        else if (g == GUID_NPC_GARDENER) gardenerOnLot = true;
+                    }
+                    continue;
+                }
+
+                uint objGuid = (ent.MasterDefinition ?? ent.Object?.OBJ)?.GUID ?? 0;
+                if (objGuid == GUID_NPC_CONTROLLER)
+                {
+                    npcController = ent;
+                    continue;
+                }
+
+                if (ent.Position == LotTilePos.OUT_OF_WORLD) continue;
+
+                var leader = ent.MultitileGroup?.GetInteractionGroupLeader(ent) ?? ent;
+                if (leader == null || leader.Dead || !seenLeaders.Add(leader.ObjectID))
+                    continue;
+                if (leader is VMGameObject go && go.Disabled > 0)
+                    continue;
+
+                if (IsObjectBroken(leader))
+                {
+                    brokenObjects.Add(leader);
+                }
+                else if (IsPhoneObject(leader))
+                {
+                    phones.Add(leader);
+                }
+            }
+
+            // Attributes verified in npccontroller.iff STR#256:
+            // [0] aGardenerHired, [2] aMaidHired, [4] aRepairmanHired.
+            bool gardenerHired = npcController != null && npcController.GetAttribute(0) != 0;
+            bool maidHired = npcController != null && npcController.GetAttribute(2) != 0;
+            bool repairmanHired = npcController != null && npcController.GetAttribute(4) != 0;
+            // Verified in npccontroller.iff BHAV #4097: Repairman spawns same-day only during 10:00..16:59.
+            bool repairmanSameDayWindow = currentHour >= 10 && currentHour < 17;
+
+            int messScore = 0;
+            int plantNeedScore = 0;
+
+            void CancelIfNeeded()
+            {
+                if (actionToCancel != null)
+                {
+                    lot.ForwardCommand(new VMNetInteractionCancelCmd
+                    {
+                        ActorUID = resident.PersistID,
+                        ActionUID = actionToCancel.UID,
+                    });
+                }
+            }
+
+            ulong savedSeed = lot.Context.RandomSeed;
+            var savedTemp = resident.Thread.TempRegisters;
+            var savedTempXL = resident.Thread.TempXL;
+            short savedHide = resident.ObjectData[(int)VMStackObjectVariable.HideInteraction];
+
+            try
+            {
+                // Priority 1: Broken objects -> Hire Repairman (in 10:00..16:59), or direct Repair fallback.
+                if (brokenObjects.Count > 0 && !repairmanOnLot && !repairmanHired)
+                {
+                    if (repairmanSameDayWindow
+                        && budgetSafeForService
+                        && _simTicksElapsed >= _repairServiceCooldownUntilTick
+                        && resident.GetPersonData(VMPersonDataVariable.RepairmanRehireTicker) <= 0
+                        && TryFindPhoneServiceCall(lot, resident, phones, "hire repairman", out var repPhone, out var repItem))
+                    {
+                        CancelIfNeeded();
+                        DispatchResidentMaintenanceCmd(lot, resident, chosenRec, repPhone, repItem);
+                        _repairServiceCooldownUntilTick = _simTicksElapsed + SERVICE_CALL_COOLDOWN_TICKS;
+                        LOG.Info("Resident NPC '{0}' (id={1}, {2}) called Repairman via phone on lot {3} (broken={4}, hour={5:00}, ctrl={6}, phones={7}).",
+                            resident.Name, resident.PersistID, chosenWasIdle ? "idle" : $"interrupted '{actionToCancel?.Name}'",
+                            _context.DbId, brokenObjects.Count, currentHour, npcController != null, phones.Count);
+                        return true;
+                    }
+
+                    if (_simTicksElapsed >= _directRepairCooldownUntilTick)
+                    {
+                        for (int i = 0; i < brokenObjects.Count; i++)
+                        {
+                            var bObj = brokenObjects[i];
+                            var menu = bObj.GetPieMenu(lot, resident, false, false);
+                            if (menu == null) continue;
+                            for (int j = 0; j < menu.Count; j++)
+                            {
+                                var item = menu[j];
+                                if (item == null || item.IsTooltip) continue;
+                                bool isRepair = ((item.Entry?.Flags ?? 0) & TTABFlags.TSOIsRepair) > 0
+                                    || NpcAutonomyBrain.NormalizeInteractionName(item.Name) == "repair";
+                                if (!isRepair) continue;
+
+                                CancelIfNeeded();
+                                DispatchResidentMaintenanceCmd(lot, resident, chosenRec, bObj, item);
+                                _directRepairCooldownUntilTick = _simTicksElapsed + DIRECT_MAINT_COOLDOWN_TICKS;
+                                LOG.Info("Resident NPC '{0}' (id={1}, {2}) directly repairing broken obj {3} on lot {4} (fallback; hour={5:00}, sameDayWindow={6}, phones={7}, broken={8}).",
+                                    resident.Name, resident.PersistID, chosenWasIdle ? "idle" : $"interrupted '{actionToCancel?.Name}'",
+                                    bObj.ObjectID, _context.DbId, currentHour, repairmanSameDayWindow, phones.Count, brokenObjects.Count);
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                // Priority 2: Dirt / trash / puddles / roaches / dirty items -> Hire Maid, or direct clean fallback.
+                bool maidMissingNow = !maidOnLot && (!maidHired || currentHour < 10 || currentHour >= 12);
+                if (maidMissingNow)
+                {
+                    VMEntity fallbackCleanObj = null;
+                    VMPieMenuInteraction fallbackCleanItem = null;
+                    bool fallbackIsPriorityMess = false;
+                    int scanned = 0;
+                    seenLeaders.Clear();
+
+                    foreach (var ent in lot.Entities)
+                    {
+                        if (scanned >= MAX_MAINTENANCE_SCAN_OBJECTS) break;
+                        if (ent is not VMGameObject || ent.Dead || ent.Position == LotTilePos.OUT_OF_WORLD)
+                            continue;
+
+                        var leader = ent.MultitileGroup?.GetInteractionGroupLeader(ent) ?? ent;
+                        if (leader == null || leader.Dead || !seenLeaders.Add(leader.ObjectID))
+                            continue;
+                        if (leader is VMGameObject go && go.Disabled > 0)
+                            continue;
+                        if (IsObjectBroken(leader))
+                            continue;
+
+                        uint g = (leader.MasterDefinition ?? leader.Object?.OBJ)?.GUID ?? 0;
+                        string text = NpcAutonomyBrain.GetObjectSearchText(leader);
+                        bool isAlwaysMess = g == GUID_ASH || g == GUID_ROACHES || g == GUID_TRASH_PILE
+                            || text.Contains("flood") || text.Contains("puddle") || text.Contains("poop")
+                            || text.Contains("deadmouse") || text.Contains("trashpile");
+
+                        bool maybeCleanable = isAlwaysMess
+                            || text.Contains("food") || text.Contains("plate") || text.Contains("dish")
+                            || text.Contains("trash") || text.Contains("toilet") || text.Contains("shower")
+                            || text.Contains("tub") || text.Contains("sink") || text.Contains("counter")
+                            || text.Contains("bed") || text.Contains("litter") || text.Contains("cage")
+                            || text.Contains("newspaper") || text.Contains("magazine") || text.Contains("fishbowl")
+                            || text.Contains("petfoodbowl") || text.Contains("aquarium");
+                        if (!maybeCleanable)
+                            continue;
+
+                        scanned++;
+                        if (isAlwaysMess)
+                            messScore += 2;
+
+                        var menu = leader.GetPieMenu(lot, resident, false, false);
+                        if (menu == null) continue;
+                        for (int i = 0; i < menu.Count; i++)
+                        {
+                            var item = menu[i];
+                            if (item == null || item.IsTooltip) continue;
+                            string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
+                            if (string.IsNullOrEmpty(norm)) continue;
+                            if (norm.Contains("have maid") || norm.Contains("clean & restock") || norm.Contains("sell")
+                                || norm.Contains("dispose") || norm.Contains("delete"))
+                                continue;
+
+                            bool isCleanAct = norm == "clean" || norm == "clean up" || norm.Contains("mop")
+                                || norm.Contains("sweep") || norm.Contains("spray") || norm.Contains("wash dishes")
+                                || norm.Contains("throw away") || norm.Contains("empty") || norm.Contains("unclog")
+                                || norm.Contains("scoop") || norm == "make bed";
+                            if (!isCleanAct) continue;
+
+                            if (!isAlwaysMess) messScore += 1;
+                            if (fallbackCleanObj == null || (isAlwaysMess && !fallbackIsPriorityMess))
+                            {
+                                fallbackCleanObj = leader;
+                                fallbackCleanItem = item;
+                                fallbackIsPriorityMess = isAlwaysMess;
+                            }
+                            break;
+                        }
+                    }
+
+                    if (messScore >= 2)
+                    {
+                        if (!maidHired
+                            && budgetSafeForService
+                            && _simTicksElapsed >= _maidServiceCooldownUntilTick
+                            && resident.GetPersonData(VMPersonDataVariable.MaidRehireTicker) <= 0
+                            && TryFindPhoneServiceCall(lot, resident, phones, "hire maid", out var maidPhone, out var maidItem))
+                        {
+                            CancelIfNeeded();
+                            DispatchResidentMaintenanceCmd(lot, resident, chosenRec, maidPhone, maidItem);
+                            _maidServiceCooldownUntilTick = _simTicksElapsed + SERVICE_CALL_COOLDOWN_TICKS;
+                            LOG.Info("Resident NPC '{0}' (id={1}, {2}) called Maid via phone on lot {3} (messScore={4}, hour={5:00}, ctrl={6}).",
+                                resident.Name, resident.PersistID, chosenWasIdle ? "idle" : $"interrupted '{actionToCancel?.Name}'",
+                                _context.DbId, messScore, currentHour, npcController != null);
+                            return true;
+                        }
+
+                        if (_simTicksElapsed >= _directCleanCooldownUntilTick && fallbackCleanObj != null && fallbackCleanItem != null)
+                        {
+                            CancelIfNeeded();
+                            DispatchResidentMaintenanceCmd(lot, resident, chosenRec, fallbackCleanObj, fallbackCleanItem);
+                            _directCleanCooldownUntilTick = _simTicksElapsed + DIRECT_MAINT_COOLDOWN_TICKS;
+                            LOG.Info("Resident NPC '{0}' (id={1}, {2}) directly cleaning '{3}' on obj {4} on lot {5} (fallback; messScore={6}, maidHired={7}).",
+                                resident.Name, resident.PersistID, chosenWasIdle ? "idle" : $"interrupted '{actionToCancel?.Name}'",
+                                fallbackCleanItem.Name, fallbackCleanObj.ObjectID, _context.DbId, messScore, maidHired);
+                            return true;
+                        }
+                    }
+                }
+
+                // Priority 3: Wilted/dry plants -> Hire Gardener, or direct Water fallback.
+                if (!gardenerOnLot && !gardenerHired)
+                {
+                    VMEntity fallbackWaterObj = null;
+                    VMPieMenuInteraction fallbackWaterItem = null;
+                    int scanned = 0;
+                    seenLeaders.Clear();
+
+                    foreach (var ent in lot.Entities)
+                    {
+                        if (scanned >= MAX_MAINTENANCE_SCAN_OBJECTS) break;
+                        if (ent is not VMGameObject || ent.Dead || ent.Position == LotTilePos.OUT_OF_WORLD)
+                            continue;
+
+                        var leader = ent.MultitileGroup?.GetInteractionGroupLeader(ent) ?? ent;
+                        if (leader == null || leader.Dead || !seenLeaders.Add(leader.ObjectID))
+                            continue;
+                        if (leader is VMGameObject go && go.Disabled > 0)
+                            continue;
+
+                        string text = NpcAutonomyBrain.GetObjectSearchText(leader);
+                        if (text.Contains("trashflower") || text.Contains("giftflowers") || text.Contains("lamp"))
+                            continue;
+
+                        bool isPlant = text.Contains("plant") || text.Contains("flower")
+                            || text.Contains("gardenplot") || text.Contains("mystictree");
+                        if (!isPlant)
+                            continue;
+
+                        scanned++;
+                        var menu = leader.GetPieMenu(lot, resident, false, false);
+                        if (menu == null) continue;
+                        for (int i = 0; i < menu.Count; i++)
+                        {
+                            var item = menu[i];
+                            if (item == null || item.IsTooltip) continue;
+                            string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
+                            if (string.IsNullOrEmpty(norm)) continue;
+                            if (norm.Contains("have gardener") || norm.Contains("force ") || norm.Contains("stomp")
+                                || norm.Contains("pick") || norm.Contains("throw away"))
+                                continue;
+
+                            if (norm == "replant")
+                            {
+                                plantNeedScore += 2;
+                            }
+                            else if (norm == "water")
+                            {
+                                plantNeedScore += 1;
+                                if (fallbackWaterObj == null)
+                                {
+                                    fallbackWaterObj = leader;
+                                    fallbackWaterItem = item;
+                                }
+                            }
+                        }
+                    }
+
+                    if (plantNeedScore >= 2)
+                    {
+                        if (budgetSafeForService
+                            && _simTicksElapsed >= _gardenerServiceCooldownUntilTick
+                            && resident.GetPersonData(VMPersonDataVariable.GardenerRehireTicker) <= 0
+                            && TryFindPhoneServiceCall(lot, resident, phones, "hire gardener", out var gardPhone, out var gardItem))
+                        {
+                            CancelIfNeeded();
+                            DispatchResidentMaintenanceCmd(lot, resident, chosenRec, gardPhone, gardItem);
+                            _gardenerServiceCooldownUntilTick = _simTicksElapsed + SERVICE_CALL_COOLDOWN_TICKS;
+                            LOG.Info("Resident NPC '{0}' (id={1}, {2}) called Gardener via phone on lot {3} (plantNeedScore={4}, hour={5:00}, ctrl={6}).",
+                                resident.Name, resident.PersistID, chosenWasIdle ? "idle" : $"interrupted '{actionToCancel?.Name}'",
+                                _context.DbId, plantNeedScore, currentHour, npcController != null);
+                            return true;
+                        }
+
+                        if (_simTicksElapsed >= _directGardenCooldownUntilTick && fallbackWaterObj != null && fallbackWaterItem != null)
+                        {
+                            CancelIfNeeded();
+                            DispatchResidentMaintenanceCmd(lot, resident, chosenRec, fallbackWaterObj, fallbackWaterItem);
+                            _directGardenCooldownUntilTick = _simTicksElapsed + DIRECT_MAINT_COOLDOWN_TICKS;
+                            LOG.Info("Resident NPC '{0}' (id={1}, {2}) directly watering obj {3} on lot {4} (fallback; plantNeedScore={5}).",
+                                resident.Name, resident.PersistID, chosenWasIdle ? "idle" : $"interrupted '{actionToCancel?.Name}'",
+                                fallbackWaterObj.ObjectID, _context.DbId, plantNeedScore);
+                            return true;
+                        }
+                    }
+                }
+
+                if (brokenObjects.Count > 0 || messScore >= 2 || plantNeedScore >= 2)
+                {
+                    LOG.Info("Maintenance scan lot {0} (hour={1:00}, resident='{2}' [{3}], phones={4}, ctrl={5}): broken={6}, mess={7}, plants={8}, hired=(R:{9}/M:{10}/G:{11}), onLot=(R:{12}/M:{13}/G:{14}), budgetSafe={15} -> no action dispatched (cooldown/already hired/no valid interaction).",
+                        _context.DbId, currentHour, resident.Name, chosenWasIdle ? "idle" : "busy", phones.Count, npcController != null,
+                        brokenObjects.Count, messScore, plantNeedScore,
+                        repairmanHired, maidHired, gardenerHired,
+                        repairmanOnLot, maidOnLot, gardenerOnLot, budgetSafeForService);
+                }
+            }
+            finally
+            {
+                lot.Context.RandomSeed = savedSeed;
+                resident.Thread.TempRegisters = savedTemp;
+                resident.Thread.TempXL = savedTempXL;
+                resident.ObjectData[(int)VMStackObjectVariable.HideInteraction] = savedHide;
+            }
+
+            return false;
+        }
+
+        private static bool TryFindPhoneServiceCall(
+            VM lot,
+            VMAvatar resident,
+            List<VMEntity> phones,
+            string targetInteractionLower,
+            out VMEntity chosenPhone,
+            out VMPieMenuInteraction chosenItem)
+        {
+            chosenPhone = null;
+            chosenItem = null;
+            if (phones == null || phones.Count == 0)
+                return false;
+
+            for (int i = 0; i < phones.Count; i++)
+            {
+                var phone = phones[i];
+                var menu = phone.GetPieMenu(lot, resident, false, false);
+                if (menu == null) continue;
+                for (int j = 0; j < menu.Count; j++)
+                {
+                    var item = menu[j];
+                    if (item == null || item.IsTooltip) continue;
+                    string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
+                    if (norm == targetInteractionLower)
+                    {
+                        chosenPhone = phone;
+                        chosenItem = item;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void DispatchResidentMaintenanceCmd(
+            VM lot,
+            VMAvatar resident,
+            ActiveNpcRecord rec,
+            VMEntity targetObj,
+            VMPieMenuInteraction item)
+        {
+            rec.IdleSinceSimTick = -1;
+            rec.NextDecisionSimTick = _simTicksElapsed + 300;
+            rec.PendingTargetLeaderObjId = targetObj.ObjectID;
+            rec.PendingTargetUntilSimTick = _simTicksElapsed + 180;
+            lot.ForwardCommand(new VMNetInteractionCmd
+            {
+                ActorUID = resident.PersistID,
+                CalleeID = targetObj.ObjectID,
+                Interaction = item.ID,
+                Param0 = item.Param0,
+                Global = item.Global,
+            });
         }
     }
 }

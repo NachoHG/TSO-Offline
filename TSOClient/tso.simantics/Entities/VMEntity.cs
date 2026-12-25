@@ -1858,6 +1858,7 @@ namespace FSO.SimAntics
 
         public Dictionary<int, short> MotiveAdChanges;
         public bool IsTooltip;
+        public Action CustomAction;
 
         public override string ToString()
         {

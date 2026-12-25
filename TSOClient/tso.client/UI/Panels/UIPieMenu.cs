@@ -126,7 +126,8 @@ namespace FSO.Client.UI.Panels
                     ColorMod = colorMod,
                     ID = pieItem.ID,
                     Param0 = pieItem.Param0,
-                    Global = pieItem.Global
+                    Global = pieItem.Global,
+                    CustomAction = pieItem.CustomAction
                 };
                 category.Children.Add(item);
                 category.ChildrenByName[item.Name] = item;
@@ -340,6 +341,14 @@ namespace FSO.Client.UI.Panels
                 RenderMenu();
             } else {
 
+                if (action.CustomAction != null)
+                {
+                    action.CustomAction();
+                    HITVM.Get().PlaySoundEvent(UISounds.QueueAdd);
+                    m_Parent.ClosePie();
+                    return;
+                }
+
                 if (m_Obj == m_Parent.GotoObject)
                 {
                     m_Parent.vm.SendCommand(new VMNetGotoCmd
@@ -430,6 +439,7 @@ namespace FSO.Client.UI.Panels
         public bool Global;
         public int ColorMod;
         public string Name;
+        public Action CustomAction;
         public List<UIPieMenuItem> Children = new List<UIPieMenuItem>();
         public Dictionary<string, UIPieMenuItem> ChildrenByName = new Dictionary<string, UIPieMenuItem>();
         public UIPieMenuItem Parent;

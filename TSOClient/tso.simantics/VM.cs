@@ -1124,6 +1124,7 @@ namespace FSO.SimAntics
         TS1BuildBuyChange,
         TSOUpgraded,
         TSOUserLeaveBuildBuy,
-        Resync
+        Resync,
+        SoloOfflineAskFood
     }
 }

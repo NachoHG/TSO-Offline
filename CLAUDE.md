@@ -61,9 +61,21 @@ dotnet build TSOClient/FSO.Server.Core/FSO.Server.Core.csproj -c Release --no-re
 - `TSOClient/tso.client/UI/Panels/UIUCP.cs`, `TSOClient/tso.client/UI/Screens/CoreGameScreen.cs` — HUD clock, City Map lighting, and pre-sync lot clock read `SoloOfflineClock` when enabled.
 - `TSOClient/tso.client/UI/Panels/UISoloOfflineOptionsDialog.cs` — Live toggles and `1x / 2x / 3x` cycle buttons for friendship/skill pacing + `events.json` notice.
 
-### Phase 3B — Planned / In Progress
-- `"Pedir comida (Group Meal)"` interaction (`VMNetAskResidentFoodCmd`, `VMCommandType = 53`, `CustomAction` on `VMPieMenuInteraction` / `UIPieMenuItem`).
-- Automatic lot maintenance by real residents (`EnableResidentLotMaintenance`: native `Hire Repairman` / `Hire Maid` / `Hire Gardener` phone calls + direct fallbacks).
+### Phase 3B — Ask Resident for Group Meal & Automatic Resident Lot Maintenance (Uncommitted)
+- `"Pedir comida (Group Meal)"`:
+  - `TSOClient/tso.simantics/Entities/VMEntity.cs` — Added `Action CustomAction` on `VMPieMenuInteraction`.
+  - `TSOClient/tso.client/UI/Panels/UIPieMenu.cs` — Propagated and invoked `CustomAction` before standard interaction dispatch.
+  - `TSOClient/tso.simantics/VM.cs` — Added `VMEventType.SoloOfflineAskFood`.
+  - `TSOClient/tso.simantics/NetPlay/Model/Commands/VMNetAskResidentFoodCmd.cs` — New command (`VMCommandType.AskResidentFood = 53`) validating `SoloOffline`, non-resident human caller, and `SoloOfflineNpc` target with `Roommate..Owner` permissions.
+  - `TSOClient/tso.simantics/NetPlay/Model/VMNetCommand.cs` — Registered `AskResidentFood = 53`.
+  - `TSOClient/tso.client/UI/Panels/UILotControl.cs` — Injects `"Pedir comida (Group Meal);1"` only on real resident NPCs (`SoloOfflineNpc`, `Roommate..Owner`) when visiting another Sim's lot.
+  - `TSOClient/FSO.Server/Servers/Lot/Domain/LotContainer.cs` — Routes `VMEventType.SoloOfflineAskFood` via `LotThreadActions` to `LotNpcManager.HandleAskForFood(...)`.
+  - `TSOClient/FSO.Server/Servers/Lot/Domain/NpcAutonomyBrain.cs` — Exposed `IsCookingOrFoodObject`, `NormalizeInteractionName`, `GetObjectSearchText`, `IsBedObject`, `IsShowerOrBathtub` as `internal static`.
+  - `TSOClient/FSO.Server/Servers/Lot/Domain/LotNpcManager.cs` — `HandleAskForFood(...)` with 8 s sim cooldown, snapshot/restore of VM RNG/registers, `FindReadyFoodOnLot(...)` using real `food.iff`/`foodunleashed.iff`/`buffettable.iff` GUIDs (not blindly filtering `"bbq"`/`"bar"` substrings and skipping carried items), completion tracking (`UpdatePendingFoodAnnouncements(...)`) emitting `"¡La comida está lista! Sírvete cuando quieras."` via `VMNetChatCmd`, and 4 floating-bubble outcomes.
+- Automatic Resident Lot Maintenance (`EnableResidentLotMaintenance`):
+  - `TSOClient/tso.common/SoloOfflineConfig.cs` — Added `volatile bool EnableResidentLotMaintenance = true` (`enableResidentLotMaintenance`), copied in `Clone()`.
+  - `TSOClient/tso.client/UI/Panels/UISoloOfflineOptionsDialog.cs` — Added `"Mantenimiento automático de residentes"` checkbox row (`Y = 222` within `470x454` / `470x494`).
+  - `TSOClient/FSO.Server/Servers/Lot/Domain/LotNpcManager.cs` — Periodic scan (first at ~10 s real at 1x, then every 4 TSO sim min and >= 4 s real time, paused during late night) using native TSO `phones.iff` (`0x86E0BBB5` / `0x6B264238`) interactions `"Hire Repairman"`, `"Hire Maid"`, and `"Hire Gardener"` with `npccontroller.iff` (`0x70F69082` attrs `0/2/4`, looked up **before** skipping `OUT_OF_WORLD`!), Repairman `10:00–16:59` same-day window check, two-pass resident selection (idle first, else interruptible casual leisure/skill), native service NPC GUID checks (`0xC61931DC` Maid, `0x565AA54B` Repairman, `0xD62B91B4` Gardener), resident & lot-owner budget guard (`>= 5000`), direct Repair/Clean/Water fallbacks, diagnostic `LOG.Info` summaries, and `CleanupServiceNpcsForShutdown(...)` before `SaveRing()`.
 
 ## 4. Critical Invariants & Solved Pitfalls (DO NOT BREAK)
 

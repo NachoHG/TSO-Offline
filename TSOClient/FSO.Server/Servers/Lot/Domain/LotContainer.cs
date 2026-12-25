@@ -1322,6 +1322,16 @@ namespace FSO.Server.Servers.Lot.Domain
                     ScheduleHollowUpdate(HOLLOW_UPDATE_FREQ_MS);
                 }
             }
+            else if (type == VMEventType.SoloOfflineAskFood && data is VMNetAskResidentFoodCmd foodCmd)
+            {
+                if (IsSoloOffline && ClientCount <= 1 && !IsSpectatorMode)
+                {
+                    lock (LotThreadActions)
+                    {
+                        LotThreadActions.Enqueue(() => NpcManager?.HandleAskForFood(Lot, foodCmd.ActorUID, foodCmd.TargetResidentUID));
+                    }
+                }
+            }
         }
 
         private void ScheduleHollowUpdate(int frequency)

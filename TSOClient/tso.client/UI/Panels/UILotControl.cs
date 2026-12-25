@@ -565,6 +565,37 @@ namespace FSO.Client.UI.Panels
                         else
                         {
                             var menu = obj.GetPieMenu(vm, ActiveEntity, false, true);
+                            if (vm?.TSOState?.Flags.HasFlag(VMTSOLotStateFlags.SoloOffline) == true
+                                && !IsSpectator
+                                && obj is VMAvatar targetAva
+                                && targetAva != ActiveEntity
+                                && targetAva.PersistID != 0
+                                && !targetAva.Dead
+                                && targetAva.KillTimeout == -1
+                                && targetAva.TSOState is VMTSOAvatarState targetState
+                                && targetState.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc)
+                                && targetState.Permissions >= VMTSOAvatarPermissions.Roommate
+                                && targetState.Permissions <= VMTSOAvatarPermissions.Owner)
+                            {
+                                uint myUid = ActiveEntity.PersistID;
+                                bool callerIsLotResident = (vm.TSOState.OwnerID == myUid)
+                                    || (vm.TSOState.Roommates?.Contains(myUid) ?? false);
+                                if (!callerIsLotResident)
+                                {
+                                    uint targetUid = targetAva.PersistID;
+                                    menu.Add(new VMPieMenuInteraction
+                                    {
+                                        Name = "Pedir comida (Group Meal);1",
+                                        CustomAction = () =>
+                                        {
+                                            vm?.SendCommand(new VMNetAskResidentFoodCmd
+                                            {
+                                                TargetResidentUID = targetUid
+                                            });
+                                        }
+                                    });
+                                }
+                            }
                             if (menu.Count != 0)
                             {
                                 HITVM.Get().PlaySoundEvent(UISounds.PieMenuAppear);

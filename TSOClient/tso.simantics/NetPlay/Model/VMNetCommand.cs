@@ -63,6 +63,7 @@ namespace FSO.SimAntics.NetPlay.Model
             { VMCommandType.GotoLot, typeof(VMNetGotoLotCmd) },
             { VMCommandType.LeaveBuildBuy, typeof(VMNetLeaveBuildBuyCmd) },
             { VMCommandType.SetSpeed, typeof(VMNetSetSpeedCmd) },
+            { VMCommandType.AskResidentFood, typeof(VMNetAskResidentFoodCmd) },
         };
         public static Dictionary<Type, VMCommandType> ReverseMap = CmdMap.ToDictionary(x => x.Value, x => x.Key);
 
@@ -182,5 +183,6 @@ namespace FSO.SimAntics.NetPlay.Model
         GotoLot = 50,
         LeaveBuildBuy = 51,
         SetSpeed = 52,
+        AskResidentFood = 53,
     }
 }
