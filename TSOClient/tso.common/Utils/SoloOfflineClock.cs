@@ -132,6 +132,24 @@ namespace FSO.Common.Utils
             }
         }
 
+        /// <summary>
+        /// Computes a UTC timestamp whose TSOTime.FromUTC(...) matches the given TSO clock
+        /// (hours, minutes, seconds), keeping VMClock.UTCNow and VMVariableScope.TSOStandardTime
+        /// synchronized with SoloOfflineClock across Pause / 1x / 2x / 3x speeds.
+        /// </summary>
+        public static long ComputeAlignedUtcStartTicks(int hours, int minutes, int seconds, DateTime? referenceUtcDate = null)
+        {
+            int cHours = Math.Clamp(hours, 0, 23);
+            int cMinutes = Math.Clamp(minutes, 0, 59);
+            int cSeconds = Math.Clamp(seconds, 0, 59);
+
+            int cycleSeconds = (cHours * 300) + (cMinutes * 5) + (cSeconds / 12);
+            int remainderMs = ((cSeconds % 12) * 1000) / 12;
+
+            DateTime baseUtcMidnight = DateTime.SpecifyKind((referenceUtcDate ?? DateTime.UtcNow).Date, DateTimeKind.Utc);
+            return baseUtcMidnight.AddSeconds(cycleSeconds).AddMilliseconds(remainderMs).Ticks;
+        }
+
         public static (int Hours, int Minutes, int Seconds, int DayOfMonth, int Month, int Year) GetFullState()
         {
             lock (_lock)

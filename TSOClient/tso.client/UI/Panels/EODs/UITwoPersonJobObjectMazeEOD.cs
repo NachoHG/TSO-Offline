@@ -166,9 +166,6 @@ namespace FSO.Client.UI.Panels.EODs
             if (PayoutField != null)
             {
                 PayoutField.Alignment = TextAlignment.Left;
-
-                // "Waiting for Logic Player"
-                ShowWaitingMessageHandler(evt, data); // disables buttons, sets time to 0
             }
 
             // add listeners to buttons, sscale them
@@ -203,6 +200,10 @@ namespace FSO.Client.UI.Panels.EODs
                 Expandable = false,
                 Expanded = false
             });
+
+            // "Waiting for Logic Player" (called after ShowEODMode so Parent is attached)
+            if (PayoutField != null)
+                ShowWaitingMessageHandler(evt, data); // disables buttons, sets time to 0
         }
         private void ShowLogicPlayerHandler(string evt, byte[] data)
         {
@@ -253,6 +254,9 @@ namespace FSO.Client.UI.Panels.EODs
         }
         private void UpdateCellHandler(string evt, byte[] wallConfigAndColor)
         {
+            if (string.IsNullOrEmpty(evt) || evt.Length < 9 || wallConfigAndColor == null || wallConfigAndColor.Length != 2
+                || NorthWall == null || ColoredBoxes == null || ColoredBoxes.Length < 5 || PayoutField == null)
+                return;
             evt = evt.Remove(0, 8); // remove "TSOMaze_"
             bool enableButtons = (evt[0] == 'U'); // if "Update_Cell"
             bool showExit = (evt[0] == 'F');
@@ -280,27 +284,31 @@ namespace FSO.Client.UI.Panels.EODs
         private void ShowWaitingMessageHandler(string evt, byte[] nothing)
         {
             SetTime(0);
-            if (PayoutField != null) // charisma player
+            if (PayoutField != null && NorthWall != null && ColoredBoxes != null && ColoredBoxes.Length >= 5) // charisma player
             {
                 AddWalls(-1, -1, (byte)MazeWallConfigCodes.All);
                 UpdateCellColorAndLabel(BLANK_STRING_INDEX);
                 PayoutField.Caption = WaitingMessage;
             }
-            Parent.Invalidate();
+            Parent?.Invalidate();
         }
         /*
          * Update the EODTimer and Tip
          */
         private void UpdateTimerHandler(string evt, byte[] time)
         {
+            if (time == null || time.Length < 4)
+                return;
             SetTime(BitConverter.ToInt32(time, 0));
-            Parent.Invalidate();
+            Parent?.Invalidate();
         }
         /*
          * Displays a UIAlert if the players solved the maze (win) or ran out of time (loss)
          */
         private void ShowResultAlertHandler(string evt, byte[] result)
         {
+            if (result == null || result.Length == 0)
+                return;
             var randomMessageString = Rand.Next(0, 5);
             var successOrFailureTitle = 28; // "Success"
             if (result[0] == 0) // loss
@@ -329,6 +337,8 @@ namespace FSO.Client.UI.Panels.EODs
         }
         private void MarkCellHandler(string evt, byte[] coords)
         {
+            if (string.IsNullOrEmpty(evt) || evt.Length < 9 || coords == null || coords.Length < 2 || Script == null)
+                return;
             UIContainer container = ColoredCellsContainer;
             evt = evt.Remove(0, 8); // remove "TSOMaze_"
             if (coords.Length > 0 && coords.Length % 2 == 0)
@@ -374,7 +384,7 @@ namespace FSO.Client.UI.Panels.EODs
                     color.Y += coords[x++] * CellOffsetY;
                     color.X += coords[x] * CellOffsetX;
                     color.Tooltip = GameFacade.Strings.GetString("f112", index);
-                    container.Add(color);
+                    container?.Add(color);
                 }
             }
         }
@@ -436,6 +446,8 @@ namespace FSO.Client.UI.Panels.EODs
          */
         private void DrawSolutionHandler(string evt, byte[] solutionPathCoords)
         {
+            if (solutionPathCoords == null || Script == null || ColoredCellsContainer == null || SolutionPathContainer == null)
+                return;
             ColoredCellsContainer.Visible = false;
             if (solutionPathCoords.Length > 2 && solutionPathCoords.Length % 2 == 1)
             {

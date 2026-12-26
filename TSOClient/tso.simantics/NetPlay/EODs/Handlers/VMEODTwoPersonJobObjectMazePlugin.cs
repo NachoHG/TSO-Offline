@@ -29,6 +29,46 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
         private List<AbstractMazeCell<TSOMazeData>> SolutionPath;
         private int ThisRoundOriginColor;
         private int Tock;
+        private int _roundId;
+
+        public VMEODTwoPersonJobObjectMazePluginStates CurrentState => GameState;
+        public VMEODClient LogicClient => LogicPlayer;
+        public VMEODClient CharismaClient => CharismaPlayer;
+        public bool IsMazeGenerated => MazeGenerated;
+        public bool IsMazeSolved => MazeSolved;
+        public int CurrentRoundTimeRemaining => RoundTimeRemaining;
+        public int RoundId => _roundId;
+        public int CurrentCharismaRow => CharismaPlayerOrigin?.Row ?? -1;
+        public int CurrentCharismaCol => CharismaPlayerOrigin?.Column ?? -1;
+        public int CurrentExitRow => SolutionCell?.Row ?? -1;
+        public int CurrentExitCol => SolutionCell?.Column ?? -1;
+
+        public List<AbstractMazeCellCardinalDirections> GetRemainingDirectionsToExit()
+        {
+            var result = new List<AbstractMazeCellCardinalDirections>();
+            if (!MazeGenerated || CurrentMaze == null || CharismaPlayerOrigin == null || SolutionCell == null)
+                return result;
+
+            if (CharismaPlayerOrigin.Equals(SolutionCell))
+                return result;
+
+            var path = CurrentMaze.GetPathFromOriginToExit(CharismaPlayerOrigin, SolutionCell, 999);
+            if (path == null || path.Count < 2)
+                return result;
+
+            for (int i = 0; i < path.Count - 1; i++)
+            {
+                var cur = path[i];
+                var next = path[i + 1];
+                int dr = next.Row - cur.Row;
+                int dc = next.Column - cur.Column;
+                if (dr == -1 && dc == 0) result.Add(AbstractMazeCellCardinalDirections.North);
+                else if (dr == 1 && dc == 0) result.Add(AbstractMazeCellCardinalDirections.South);
+                else if (dr == 0 && dc == -1) result.Add(AbstractMazeCellCardinalDirections.West);
+                else if (dr == 0 && dc == 1) result.Add(AbstractMazeCellCardinalDirections.East);
+            }
+            return result;
+        }
 
         public static readonly int MAX_ROWS = 8;
         public static readonly int MAX_COLUMNS = 36;
@@ -45,6 +85,9 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
 
             // listeners
             BinaryHandlers["TSOMaze_Button_Click"] = CharismaButtonClickedHandler;
+
+            // Ensure the first maze is generated before both players connect (fixes upstream Ready shutdown bug).
+            Reset();
         }
         public override void Tick()
         {
@@ -153,12 +196,22 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                 var args = client.Invoker.Thread.TempRegisters;
                 if (args[0] == 1)
                 {
+                    if (LogicPlayer != null && !LogicPlayer.Equals(client))
+                    {
+                        Server.Disconnect(client);
+                        return;
+                    }
                     LogicPlayer = client;
                     client.Send("TSOMaze_Show_Logic", new byte[0]);
                     CooldownTimer = 6;
                 }
                 else
                 {
+                    if (CharismaPlayer != null && !CharismaPlayer.Equals(client))
+                    {
+                        Server.Disconnect(client);
+                        return;
+                    }
                     CharismaPlayer = client;
                     client.Send("TSOMaze_Show_Charisma", new byte[0]);
                     CooldownTimer = 8;
@@ -253,6 +306,8 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     }
                 case VMEODTwoPersonJobObjectMazePluginStates.Ready:
                     {
+                        if (!MazeGenerated || CurrentMaze == null)
+                            Reset();
                         Tock = 0;
                         RoundTimeRemaining = ReactionSeconds;
                         GameState = state;
@@ -270,23 +325,26 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
                     {
                         if (MazeSolved)
                         {
-                            Controller.SendOBJEvent(new VMEODEvent((short)VMEODTwoPersonObjectMazePluginEvents.Success));
+                            Controller?.SendOBJEvent(new VMEODEvent((short)VMEODTwoPersonObjectMazePluginEvents.Success));
                             BroadcastSharedEvent("TSOMaze_Show_Result", new byte[] { 1 }); // win dialog as UIAlert
                             // send the Logic Player the solution by sending (y,x) coords
                             List<byte> solutionCoords = new List<byte>();
                             // but send the cell color first
                             solutionCoords.Add((byte)ThisRoundOriginColor);
-                            for (int index = 0; index < SolutionPath.Count - 1; index++)
+                            if (SolutionPath != null)
                             {
-                                solutionCoords.Add((byte)SolutionPath[index].Row);
-                                solutionCoords.Add((byte)SolutionPath[index].Column);
+                                for (int index = 0; index < SolutionPath.Count - 1; index++)
+                                {
+                                    solutionCoords.Add((byte)SolutionPath[index].Row);
+                                    solutionCoords.Add((byte)SolutionPath[index].Column);
+                                }
                             }
                             if (LogicPlayer != null)
                                 LogicPlayer.Send("TSOMaze_Draw_Solution", solutionCoords.ToArray());
                         }
                         else // failed to solve
                         {
-                            Controller.SendOBJEvent(new VMEODEvent((short)VMEODTwoPersonObjectMazePluginEvents.Failure));
+                            Controller?.SendOBJEvent(new VMEODEvent((short)VMEODTwoPersonObjectMazePluginEvents.Failure));
                             BroadcastSharedEvent("TSOMaze_Show_Result", new byte[] { 0 }); // loss dialog as UIAlert
                         }
                         Tock = 0;
@@ -298,6 +356,7 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
         }
         private void Reset()
         {
+            _roundId++;
             MazeGenerated = false;
             MazeSolved = false;
             LogicPlayerHasInit = false;

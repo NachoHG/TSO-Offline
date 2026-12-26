@@ -13,6 +13,7 @@ using FSO.SimAntics;
 using FSO.SimAntics.Engine;
 using FSO.SimAntics.Model;
 using FSO.SimAntics.Model.TSOPlatform;
+using FSO.SimAntics.NetPlay.EODs.Handlers;
 using FSO.SimAntics.NetPlay.Model;
 using FSO.SimAntics.NetPlay.Model.Commands;
 using NLog;
@@ -186,6 +187,8 @@ namespace FSO.Server.Servers.Lot.Domain
         private short _pendingFreeWillLeaderId;
         private long _pendingFreeWillUntilSimTick;
         private ushort _activeFreeWillActionUid;
+        private long _activeFreeWillStartedSimTick;
+        private long _lastFreeWillCancelCheckSimTick;
         private bool _wasNpcNeighborsEnabled;
         private bool _wasLotOwnerNpcsEnabled;
         private bool _wasCoopBotsEnabled;
@@ -289,14 +292,24 @@ namespace FSO.Server.Servers.Lot.Domain
                 && (_config.Archive?.SoloOffline?.EnablePlayerFreeWill ?? false);
         }
 
-        private bool CanOperateOnLot(int humanClientCount, bool isSpectatorMode)
+        private bool CanOperateOnLot(VM lot, int humanClientCount, bool isSpectatorMode)
         {
             if (!(_config.Archive?.IsSoloOffline ?? false)) return false;
             if (humanClientCount != 1) return false;
             if (isSpectatorMode) return false;
-            if (_isJobLot || _isTransientLot || _isUnownedLot || _context.Action.IsCleanup()) return false;
+            if (_isTransientLot || _isUnownedLot || _context.Action.IsCleanup()) return false;
             if (_lotPersist == null) return false;
+            if (_isJobLot)
+                return IsNightclubJobLot(lot) && IsCoopBotsEnabled();
             return true;
+        }
+
+        private bool IsNightclubJobLot(VM lot)
+        {
+            if (!_isJobLot) return false;
+            if (_lotPersist?.name != null && _lotPersist.name.StartsWith("{job:2:", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return lot?.EODHost?.GetFirstHandler<VMEODNightclubControllerPlugin>() != null;
         }
 
         private bool IsResidentialLot()
@@ -342,9 +355,9 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             if (lot == null || lot.Aborting) return;
 
-            if (!CanOperateOnLot(humanClientCount, isSpectatorMode))
+            if (!CanOperateOnLot(lot, humanClientCount, isSpectatorMode))
             {
-                if (_activeNpcs.Count > 0)
+                if (_activeNpcs.Count > 0 || _coopCoordinator.HasActiveSession)
                     RequestAllLeave(lot);
                 return;
             }
@@ -355,6 +368,13 @@ namespace FSO.Server.Servers.Lot.Domain
 
             _simTicksElapsed += simTicksAdvanced;
 
+            // Dedicated minimal path for Nightclub JobLots: ONLY the 1 DJ <-> Dancer partner bot.
+            if (_isJobLot)
+            {
+                TickNightclubJobLot(lot);
+                return;
+            }
+
             int currentHour = lot.Context.Clock?.Hours ?? 12;
             bool isResidential = IsResidentialLot();
             bool npcNeighborsMaster = IsNpcNeighborsMasterEnabled();
@@ -364,6 +384,16 @@ namespace FSO.Server.Servers.Lot.Domain
 
             // Always track human idle state cleanly every tick so manual orders immediately reset the timer.
             VMAvatar humanAvatar = UpdateHumanIdleState(lot);
+
+            // Smartly cancel stale/long auto-initiated PlayerFreeWill actions (NEVER manual player orders!).
+            if (playerFreeWillEnabled
+                && humanAvatar != null
+                && _activeFreeWillActionUid != 0
+                && (_simTicksElapsed - _lastFreeWillCancelCheckSimTick) >= 30)
+            {
+                _lastFreeWillCancelCheckSimTick = _simTicksElapsed;
+                TryInterruptStalePlayerFreeWillAction(lot, humanAvatar);
+            }
 
             // Optional Player Free Will (only when completely idle for ~10 sim seconds + real-time floor).
             if (playerFreeWillEnabled && humanAvatar != null && _humanIdleSinceSimTick >= 0)
@@ -402,6 +432,7 @@ namespace FSO.Server.Servers.Lot.Domain
                             _pendingFreeWillLeaderId = ResolveLeaderId(lot.GetObjectById(fwIcmd.CalleeID));
                             _pendingFreeWillUntilSimTick = _simTicksElapsed + PLAYER_FREE_WILL_PENDING_TICKS;
                             _activeFreeWillActionUid = 0;
+                            _activeFreeWillStartedSimTick = 0;
                         }
                         LOG.Info("Player FreeWill '{0}' (id={1}) decision: {2}", humanAvatar.Name, humanAvatar.PersistID, fwSummary);
                         lot.ForwardCommand(fwCmd);
@@ -794,6 +825,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 _humanIdleSinceSimTick = -1;
                 _humanIdleSinceRealTs = 0;
                 _activeFreeWillActionUid = 0;
+                _activeFreeWillStartedSimTick = 0;
                 _pendingFreeWillUntilSimTick = 0;
                 return null;
             }
@@ -822,10 +854,12 @@ namespace FSO.Server.Servers.Lot.Domain
             if (nonIdleCount == 0)
             {
                 _activeFreeWillActionUid = 0;
+                _activeFreeWillStartedSimTick = 0;
             }
             else if (nonIdleCount > 1)
             {
                 _activeFreeWillActionUid = 0;
+                _activeFreeWillStartedSimTick = 0;
                 _pendingFreeWillUntilSimTick = 0;
             }
             else
@@ -837,17 +871,20 @@ namespace FSO.Server.Servers.Lot.Domain
                             || (_pendingFreeWillLeaderId != 0 && ResolveLeaderId(soleAction.Callee) == _pendingFreeWillLeaderId)))
                     {
                         _activeFreeWillActionUid = soleAction.UID;
+                        _activeFreeWillStartedSimTick = _simTicksElapsed;
                         _pendingFreeWillUntilSimTick = 0;
                     }
                     else
                     {
                         _activeFreeWillActionUid = 0;
+                        _activeFreeWillStartedSimTick = 0;
                         _pendingFreeWillUntilSimTick = 0;
                     }
                 }
                 else if (_activeFreeWillActionUid != 0 && soleAction.UID != _activeFreeWillActionUid)
                 {
                     _activeFreeWillActionUid = 0;
+                    _activeFreeWillStartedSimTick = 0;
                 }
             }
 
@@ -878,6 +915,97 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             return human;
+        }
+
+        internal bool TryInterruptStalePlayerFreeWillAction(VM lot, VMAvatar human)
+        {
+            if (lot == null || human?.Thread == null || _activeFreeWillActionUid == 0)
+                return false;
+            if (human.Thread.EODConnection != null || _coopCoordinator.HasActiveSession)
+                return false;
+
+            int nonIdleCount = 0;
+            FSO.SimAntics.Engine.VMQueuedAction soleAction = null;
+            var queue = human.Thread.Queue;
+            for (int i = 0; i < queue.Count; i++)
+            {
+                var q = queue[i];
+                if (q == null) continue;
+                if (q.Mode == FSO.SimAntics.Engine.VMQueueMode.Idle || q.Priority <= (short)FSO.SimAntics.Engine.VMQueuePriority.Idle)
+                    continue;
+                nonIdleCount++;
+                soleAction = q;
+                if (nonIdleCount > 1) break;
+            }
+
+            if (nonIdleCount != 1 || soleAction == null || soleAction.UID != _activeFreeWillActionUid)
+            {
+                _activeFreeWillActionUid = 0;
+                _activeFreeWillStartedSimTick = 0;
+                return false;
+            }
+
+            var callee = soleAction.Callee;
+            string normName = NpcAutonomyBrain.NormalizeInteractionName(soleAction.Name);
+            bool isBed = callee != null && NpcAutonomyBrain.IsBedObject(callee);
+            bool isShowerOrTub = callee != null && NpcAutonomyBrain.IsShowerOrBathtub(callee);
+            bool isHotTub = NpcAutonomyBrain.IsHotTubObject(callee);
+            bool isSleepingOrBed = human.GetMotiveData(VMMotive.SleepState) > 0
+                || isBed
+                || normName.Contains("sleep")
+                || normName.Contains("nap");
+            bool isStickyRelax = isHotTub || (!isSleepingOrBed && NpcAutonomyBrain.IsStickyRelaxationObject(callee, normName));
+            bool isLeisureOrSkill = _brain.IsLeisureOrSkillObject(callee, null, normName);
+
+            short bladder = human.GetMotiveData(VMMotive.Bladder);
+            short hunger = human.GetMotiveData(VMMotive.Hunger);
+            short energy = human.GetMotiveData(VMMotive.Energy);
+            short hygiene = human.GetMotiveData(VMMotive.Hygiene);
+            short fun = human.GetMotiveData(VMMotive.Fun);
+            short comfort = human.GetMotiveData(VMMotive.Comfort);
+
+            bool helpsBladder = NpcAutonomyBrain.DoesTargetHelpMotive(callee, null, normName, VMMotive.Bladder, isBed, isShowerOrTub);
+            bool helpsHunger = NpcAutonomyBrain.DoesTargetHelpMotive(callee, null, normName, VMMotive.Hunger, isBed, isShowerOrTub);
+            bool helpsEnergy = NpcAutonomyBrain.DoesTargetHelpMotive(callee, null, normName, VMMotive.Energy, isBed, isShowerOrTub);
+            bool helpsHygiene = NpcAutonomyBrain.DoesTargetHelpMotive(callee, null, normName, VMMotive.Hygiene, isBed, isShowerOrTub);
+
+            bool addressingUrgentNeed = !isHotTub && ((bladder < 50 && helpsBladder)
+                || (hunger < 50 && helpsHunger)
+                || (energy < 60 && helpsEnergy)
+                || (hygiene < 60 && helpsHygiene));
+
+            long elapsedTicks = _simTicksElapsed - _activeFreeWillStartedSimTick;
+            if (!NpcAutonomyBrain.ShouldCancelPlayerFreeWillAction(
+                isAutoAction: true,
+                elapsedSimTicks: elapsedTicks,
+                isLeisureOrSkillAction: isLeisureOrSkill,
+                bladder: bladder,
+                hunger: hunger,
+                energy: energy,
+                hygiene: hygiene,
+                fun: fun,
+                currentlyAddressingUrgentNeed: addressingUrgentNeed,
+                out string cancelReason,
+                isSleepingOrBedAction: isSleepingOrBed,
+                isStickyRelaxationAction: isStickyRelax,
+                comfort: comfort))
+            {
+                return false;
+            }
+
+            ushort actionUid = _activeFreeWillActionUid;
+            _activeFreeWillActionUid = 0;
+            _activeFreeWillStartedSimTick = 0;
+            _lastPlayerFreeWillDecisionSimTick = _simTicksElapsed - PLAYER_FREE_WILL_COOLDOWN_TICKS + 60;
+
+            lot.ForwardCommand(new VMNetInteractionCancelCmd
+            {
+                ActorUID = human.PersistID,
+                ActionUID = actionUid,
+            });
+            LOG.Info("Player FreeWill '{0}' (id={1}) cancelled auto action '{2}' (uid={3}, reason={4}, elapsed={5}, B={6} H={7} E={8} Hy={9} F={10}).",
+                human.Name, human.PersistID, soleAction.Name ?? "?", actionUid, cancelReason, elapsedTicks, bladder, hunger, energy, hygiene, fun);
+            return true;
         }
 
         private void UpdateHumanTracking(VM lot)
@@ -1679,6 +1807,8 @@ namespace FSO.Server.Servers.Lot.Domain
             _pendingFreeWillLeaderId = 0;
             _pendingFreeWillUntilSimTick = 0;
             _activeFreeWillActionUid = 0;
+            _activeFreeWillStartedSimTick = 0;
+            _lastFreeWillCancelCheckSimTick = 0;
             _lastPlayerFreeWillDecisionSimTick = _simTicksElapsed;
             _residentSpawnInFlight = false;
             _residentPoolExhausted = false;
@@ -1732,6 +1862,8 @@ namespace FSO.Server.Servers.Lot.Domain
             _pendingFreeWillLeaderId = 0;
             _pendingFreeWillUntilSimTick = 0;
             _activeFreeWillActionUid = 0;
+            _activeFreeWillStartedSimTick = 0;
+            _lastFreeWillCancelCheckSimTick = 0;
             _loggedQuietHours = false;
             _nextMaintenanceScanSimTick = _simTicksElapsed + MAINTENANCE_FIRST_SCAN_DELAY_TICKS;
             _lastMaintenanceScanRealTs = 0;
@@ -1767,15 +1899,22 @@ namespace FSO.Server.Servers.Lot.Domain
                 return;
             }
 
-            try
+            if (!_isJobLot)
             {
-                _saveAvatars(liveNpcs, true);
+                try
+                {
+                    _saveAvatars(liveNpcs, true);
+                }
+                catch (Exception ex)
+                {
+                    LOG.Warn(ex, "Failed to save NPC avatars before shutdown on lot {0}.", _context.DbId);
+                }
+                finally
+                {
+                    lock (_residentOutfitSnapshots) _residentOutfitSnapshots.Clear();
+                }
             }
-            catch (Exception ex)
-            {
-                LOG.Warn(ex, "Failed to save NPC avatars before shutdown on lot {0}.", _context.DbId);
-            }
-            finally
+            else
             {
                 lock (_residentOutfitSnapshots) _residentOutfitSnapshots.Clear();
             }
@@ -2759,6 +2898,79 @@ namespace FSO.Server.Servers.Lot.Domain
         internal bool IsStationHumanOwned(short leaderId) => _humanOwnedStationLeaders.Contains(leaderId);
         internal bool HasActiveCoopSession => _coopCoordinator.HasActiveSession;
         internal int ActiveCoopAssignedBotCount => _coopCoordinator.AssignedBotCount;
+        public bool RequiresNormalSpeedLock => _coopCoordinator.RequiresNormalSpeedLock;
+
+        public void OnHumanChat(uint senderUid, string message)
+        {
+            _coopCoordinator.OnHumanChat(senderUid, message);
+        }
+
+        private void TickNightclubJobLot(VM lot)
+        {
+            VMAvatar humanAvatar = UpdateHumanIdleState(lot);
+            bool coopBotsEnabled = IsCoopBotsEnabled();
+
+            if (!coopBotsEnabled)
+            {
+                if (_coopCoordinator.HasActiveSession)
+                    _coopCoordinator.EndSession(lot, id => OnCoopBotReleased(lot, id));
+                DismissOrphanedTemporaryCoopBots(lot);
+                if (_activeNpcs.Count > 0)
+                    ReconcileDepartedNpcs(lot);
+                return;
+            }
+
+            if (_activeNpcs.Count > 0)
+            {
+                ReconcileDepartedNpcs(lot);
+                if (_simTicksElapsed - _lastReactiveSimTick >= REACTIVE_INTERVAL_TICKS)
+                {
+                    _lastReactiveSimTick = _simTicksElapsed;
+                    foreach (var rec in _activeNpcs.Values)
+                    {
+                        var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                        if (ava != null && ava.KillTimeout == -1)
+                            _brain.HandleReactiveState(lot, ava, _simTicksElapsed, IsNpc, true);
+                    }
+                }
+            }
+
+            // Proactively spawn 1 partner bot matching the human's complementary Nightclub role.
+            if (humanAvatar != null && _activeNpcs.Count == 0 && _simTicksElapsed >= 30)
+            {
+                short humanJobId = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobID);
+                short partnerJobId = NightclubBotHelper.GetPartnerJobId(humanJobId);
+                if (partnerJobId > 0)
+                {
+                    short humanJobGrade = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobGrade);
+                    int pendingCount;
+                    lock (_pendingSpawns) pendingCount = _pendingSpawns.Count;
+                    if (pendingCount == 0 && (_simTicksElapsed - _lastTempCoopSpawnTick) >= 30)
+                    {
+                        _lastTempCoopSpawnTick = _simTicksElapsed;
+                        BeginSpawnTemporaryCoopBot(lot, partnerJobId, humanJobGrade, allowWithoutActiveSession: true);
+                    }
+                }
+            }
+
+            _coopCoordinator.Tick(
+                lot,
+                humanAvatar,
+                _simTicksElapsed,
+                coopBotsEnabled,
+                () => SelectCoopBotCandidates(lot),
+                botId => _activeNpcs.TryGetValue(botId, out var r) && !r.LeaveRequested,
+                botId => CancelCasualActionForCoopBot(lot, botId),
+                shortage =>
+                {
+                    if (humanAvatar == null) return;
+                    short hJob = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobID);
+                    short pJob = NightclubBotHelper.GetPartnerJobId(hJob);
+                    short hGrade = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobGrade);
+                    RequestTemporaryCoopBotSpawns(lot, shortage, pJob > 0 ? pJob : (short?)null, pJob > 0 ? hGrade : (short?)null);
+                },
+                botId => OnCoopBotReleased(lot, botId));
+        }
 
         private void OnCoopBotReleased(VM lot, uint botId)
         {
@@ -2766,6 +2978,10 @@ namespace FSO.Server.Servers.Lot.Domain
                 return;
 
             rec.NextDecisionSimTick = _simTicksElapsed + 90;
+            // On Nightclub JobLots keep the single partner bot ready across rounds until leaving the lot.
+            if (_isJobLot)
+                return;
+
             if (rec.IsTemporaryCoopBot && !rec.LeaveRequested)
             {
                 rec.LeaveRequested = true;
@@ -2846,7 +3062,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
         }
 
-        private void RequestTemporaryCoopBotSpawns(VM lot, int shortage)
+        private void RequestTemporaryCoopBotSpawns(VM lot, int shortage, short? overrideOnlineJobId = null, short? overrideOnlineJobGrade = null)
         {
             if (shortage <= 0 || !IsCoopBotsEnabled() || !_coopCoordinator.HasActiveSession)
                 return;
@@ -2866,10 +3082,14 @@ namespace FSO.Server.Servers.Lot.Domain
             if (activeOrPendingTemp >= 3)
                 return;
 
-            BeginSpawnTemporaryCoopBot(lot);
+            BeginSpawnTemporaryCoopBot(lot, overrideOnlineJobId, overrideOnlineJobGrade);
         }
 
-        private void BeginSpawnTemporaryCoopBot(VM lot)
+        private void BeginSpawnTemporaryCoopBot(
+            VM lot,
+            short? overrideOnlineJobId = null,
+            short? overrideOnlineJobGrade = null,
+            bool allowWithoutActiveSession = false)
         {
             HashSet<uint> excludedIds;
             lock (_pendingSpawns)
@@ -2889,8 +3109,9 @@ namespace FSO.Server.Servers.Lot.Domain
                         _cachedSystemUserId = SoloNpcSeeder.GetSystemUserId(da);
                         if (!_cachedSystemUserId.HasValue && _config.Archive != null && _lotPersist != null)
                         {
+                            int seedShardId = _lotPersist.shard_id > 0 ? _lotPersist.shard_id : 1;
                             _cachedSystemUserId = SoloNpcSeeder.EnsureSeeded(
-                                _daFactory, FSO.Content.Content.Get(), _lotPersist.shard_id, _config.Archive);
+                                _daFactory, FSO.Content.Content.Get(), seedShardId, _config.Archive);
                         }
                     }
 
@@ -2936,6 +3157,18 @@ namespace FSO.Server.Servers.Lot.Domain
                     state.Permissions = VMTSOAvatarPermissions.Visitor;
                     state.AvatarFlags &= ~(VMTSOAvatarFlags.CanBeRoommate | VMTSOAvatarFlags.Debug | VMTSOAvatarFlags.Mayor);
                     state.AvatarFlags |= VMTSOAvatarFlags.SoloOfflineNpc;
+                    if (overrideOnlineJobId.HasValue && overrideOnlineJobId.Value > 0)
+                    {
+                        state.OnlineJobID = overrideOnlineJobId.Value;
+                        state.OnlineJobInfo ??= new Dictionary<short, VMTSOJobInfo>();
+                        state.OnlineJobInfo[overrideOnlineJobId.Value] = new VMTSOJobInfo
+                        {
+                            Level = overrideOnlineJobGrade ?? 0,
+                            Experience = 0,
+                            SickDays = 0,
+                            StatusFlags = 1,
+                        };
+                    }
                     ClampArrivalMotives(state.MotiveData, _bgRng);
 
                     _enqueueLotAction(() =>
@@ -2943,11 +3176,15 @@ namespace FSO.Server.Servers.Lot.Domain
                         bool spawned = false;
                         try
                         {
-                            if (lot == null || lot.Aborting || !IsCoopBotsEnabled() || !_coopCoordinator.HasActiveSession)
+                            if (lot == null || lot.Aborting || !IsCoopBotsEnabled())
+                                return;
+                            if (!allowWithoutActiveSession && !_coopCoordinator.HasActiveSession)
+                                return;
+                            if (allowWithoutActiveSession && _isJobLot && _activeNpcs.Count >= 1)
                                 return;
                             if (lot.GetAvatarByPersist(chosenId) != null)
                                 return;
-                            if (_coopCoordinator.AssignedBotCount >= _coopCoordinator.RequiredBots)
+                            if (!allowWithoutActiveSession && _coopCoordinator.AssignedBotCount >= _coopCoordinator.RequiredBots)
                                 return;
 
                             _activeNpcs[chosenId] = new ActiveNpcRecord

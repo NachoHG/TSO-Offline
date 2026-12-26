@@ -147,6 +147,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private int _appliedFriendshipMul = 1;
         private int _appliedSkillMul = 1;
         private bool _appliedRemoveSoloPenalty;
+        private bool _lastBandSpeedLock;
         private bool _appliedUnifiedClockActive;
         private bool _soloClockStateInitialized;
 
@@ -276,7 +277,9 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             var lot = Lot;
             if (lot == null) return;
-            bool canControlSpeed = SoloSpeedControlsEnabled && ClientCount <= 1;
+            bool bandSpeedLock = NpcManager?.RequiresNormalSpeedLock == true;
+            _lastBandSpeedLock = bandSpeedLock;
+            bool canControlSpeed = SoloSpeedControlsEnabled && ClientCount <= 1 && !bandSpeedLock;
             lot.AllowSpeedControl = canControlSpeed;
             lot.SoloOfflineTimeoutsDisabled = SoloTimeoutsDisabled && ClientCount <= 1;
 
@@ -857,6 +860,9 @@ namespace FSO.Server.Servers.Lot.Domain
 
             var ents = new List<VMEntity>(Lot.Entities);
             var needToCreate = new HashSet<uint>(RequiredGUIDs);
+            const uint JOB_CONTROLLER_GUID = 0x3161BB5B;
+            if (IsSoloOffline && !JobLot)
+                needToCreate.Add(JOB_CONTROLLER_GUID);
             var removeAll = (LotPersist.MoveFlags & LotMoveFlags.ShouldClearObjects) > 0;
             bool keepAsOwnerless = (LotPersist.ArchiveFlags & LotArchiveFlags.ArchiveFromOldSave) != 0;
             foreach (var ent in ents)
@@ -1420,10 +1426,12 @@ namespace FSO.Server.Servers.Lot.Domain
         private void ResyncTime()
         {
             Tuple<int, int, int> tsoTime;
+            long utcStartTicks;
             if (SoloUnifiedClockEnabled && ClientCount <= 1)
             {
                 var state = SoloOfflineClock.GetFullState();
                 tsoTime = new Tuple<int, int, int>(state.Hours, state.Minutes, state.Seconds);
+                utcStartTicks = SoloOfflineClock.ComputeAlignedUtcStartTicks(state.Hours, state.Minutes, state.Seconds);
                 if (Lot?.Context?.Clock != null)
                 {
                     Lot.Context.Clock.DayOfMonth = state.DayOfMonth;
@@ -1433,7 +1441,9 @@ namespace FSO.Server.Servers.Lot.Domain
             }
             else
             {
-                tsoTime = TSOTime.FromUTC(DateTime.UtcNow);
+                var now = DateTime.UtcNow;
+                tsoTime = TSOTime.FromUTC(now);
+                utcStartTicks = now.Ticks;
             }
 
             Lot.ForwardCommand(new VMNetSetTimeCmd()
@@ -1441,7 +1451,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 Hours = tsoTime.Item1,
                 Minutes = tsoTime.Item2,
                 Seconds = tsoTime.Item3,
-                UTCStart = DateTime.UtcNow.Ticks
+                UTCStart = utcStartTicks
             });
         }
 
@@ -1480,6 +1490,12 @@ namespace FSO.Server.Servers.Lot.Domain
             if (evt.Type == VMChatEventType.Debug)
             {
                 LOG.Info("LOT " + Context.DbId + ": " + evt.Text[0]);
+            }
+            else if (evt.Type == VMChatEventType.Message && IsSoloOffline && ClientCount <= 1 && evt.SenderUID != 0)
+            {
+                string msg = evt.Text != null && evt.Text.Length > 1 ? evt.Text[1] : null;
+                if (!string.IsNullOrEmpty(msg))
+                    NpcManager?.OnHumanChat(evt.SenderUID, msg);
             }
         }
 
@@ -1833,6 +1849,12 @@ namespace FSO.Server.Servers.Lot.Domain
                     }
 
                     NpcManager?.Tick(Lot, ClientCount, IsSpectatorMode, simTicksAdvanced);
+
+                    bool bandSpeedLockNow = NpcManager?.RequiresNormalSpeedLock == true;
+                    if (bandSpeedLockNow != _lastBandSpeedLock)
+                    {
+                        UpdateSoloOfflineState();
+                    }
 
                     if (soloOffline && SoloUnifiedClockEnabled && ClientCount == 1 && Lot.SpeedMultiplier > 0 && simTicksAdvanced > 0)
                     {

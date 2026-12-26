@@ -1,5 +1,6 @@
 using FSO.Server.Servers.Lot.Domain;
 using FSO.SimAntics.NetPlay.EODs.Handlers;
+using FSO.SimAntics.NetPlay.EODs.Utils;
 using Xunit;
 
 namespace FSO.SoloOffline.Tests
@@ -343,6 +344,196 @@ namespace FSO.SoloOffline.Tests
         public void ScoreBotStationCleanupInteraction_PrioritizesSellOverClearAndRejectsWork(string rawName, int expected)
         {
             Assert.Equal(expected, NpcAutonomyBrain.ScoreBotStationCleanupInteraction(rawName));
+        }
+
+        // --- Phase 3C-2: 2-Person Maze Helper ---
+
+        [Fact]
+        public void MazeBotHelper_BuildGuideMessage_EncodesSegmentsAndHandlesEdgeCases()
+        {
+            Assert.Null(MazeBotHelper.BuildGuideMessage(null));
+            Assert.Null(MazeBotHelper.BuildGuideMessage(new AbstractMazeCellCardinalDirections[0]));
+
+            Assert.Equal(
+                "Laberinto: 1 paso al Sur para salir.",
+                MazeBotHelper.BuildGuideMessage(new[] { AbstractMazeCellCardinalDirections.South }));
+
+            var path = new[]
+            {
+                AbstractMazeCellCardinalDirections.North,
+                AbstractMazeCellCardinalDirections.North,
+                AbstractMazeCellCardinalDirections.North,
+                AbstractMazeCellCardinalDirections.East,
+                AbstractMazeCellCardinalDirections.East,
+                AbstractMazeCellCardinalDirections.South,
+                AbstractMazeCellCardinalDirections.West,
+            };
+            Assert.Equal(
+                "Laberinto: Norte 3, Este 2, Sur 1 (quedan 7 pasos)",
+                MazeBotHelper.BuildGuideMessage(path, maxSegments: 3));
+        }
+
+        [Theory]
+        [InlineData("n", nameof(AbstractMazeCellCardinalDirections.North), true)]
+        [InlineData("Norte!", nameof(AbstractMazeCellCardinalDirections.North), true)]
+        [InlineData("north", nameof(AbstractMazeCellCardinalDirections.North), true)]
+        [InlineData("sur", nameof(AbstractMazeCellCardinalDirections.South), true)]
+        [InlineData("south", nameof(AbstractMazeCellCardinalDirections.South), true)]
+        [InlineData("este", nameof(AbstractMazeCellCardinalDirections.East), true)]
+        [InlineData("east", nameof(AbstractMazeCellCardinalDirections.East), true)]
+        [InlineData("oeste", nameof(AbstractMazeCellCardinalDirections.West), true)]
+        [InlineData("w", nameof(AbstractMazeCellCardinalDirections.West), true)]
+        [InlineData("left", nameof(AbstractMazeCellCardinalDirections.West), true)]
+        [InlineData("hola amigo como estas", "", false)]
+        [InlineData("", "", false)]
+        public void MazeBotHelper_TryParseDirectionCommand_ParsesValidTokensAndIgnoresChat(
+            string input,
+            string expectedDirName,
+            bool expectedOk)
+        {
+            bool ok = MazeBotHelper.TryParseDirectionCommand(input, out var dir);
+            Assert.Equal(expectedOk, ok);
+            if (expectedOk)
+                Assert.Equal(expectedDirName, dir.ToString());
+        }
+
+        [Fact]
+        public void MazeBotHelper_ChooseNextCharismaStep_PrefersHumanCommandThenPath()
+        {
+            var path = new[] { AbstractMazeCellCardinalDirections.East, AbstractMazeCellCardinalDirections.North };
+            Assert.Equal(AbstractMazeCellCardinalDirections.East, MazeBotHelper.ChooseNextCharismaStep(path, null));
+            Assert.Equal(AbstractMazeCellCardinalDirections.South, MazeBotHelper.ChooseNextCharismaStep(path, AbstractMazeCellCardinalDirections.South));
+            Assert.Null(MazeBotHelper.ChooseNextCharismaStep(new AbstractMazeCellCardinalDirections[0], null));
+        }
+
+        [Fact]
+        public void MazeBotHelper_ShouldAutoStepAndFeedback_RespectsManualOverridePause()
+        {
+            // Pending manual command always blocks auto-step.
+            Assert.False(MazeBotHelper.ShouldAutoStep(500, nextAutoMoveTick: 100, autoResumeTick: 100, hasPendingManualCommand: true));
+            // Pause window after manual command blocks auto-step until autoResumeTick.
+            Assert.False(MazeBotHelper.ShouldAutoStep(150, nextAutoMoveTick: 100, autoResumeTick: 280, hasPendingManualCommand: false));
+            // Once both timers have elapsed, auto-step resumes.
+            Assert.True(MazeBotHelper.ShouldAutoStep(280, nextAutoMoveTick: 280, autoResumeTick: 280, hasPendingManualCommand: false));
+
+            Assert.Equal("Voy al Norte.", MazeBotHelper.BuildCharismaFeedbackMessage(AbstractMazeCellCardinalDirections.North, moved: true));
+            Assert.Equal("Voy al Norte (quedan 9 pasos).", MazeBotHelper.BuildCharismaFeedbackMessage(AbstractMazeCellCardinalDirections.North, moved: true, remainingSteps: 9));
+            Assert.Equal("Voy al Norte (queda 1 paso).", MazeBotHelper.BuildCharismaFeedbackMessage(AbstractMazeCellCardinalDirections.North, moved: true, remainingSteps: 1));
+            Assert.Equal("¡Pared al Oeste!", MazeBotHelper.BuildCharismaFeedbackMessage(AbstractMazeCellCardinalDirections.West, moved: false));
+        }
+
+        [Fact]
+        public void CoopBotCoordinator_RouteStallAndSlotDedup_EliminatesBandChurn()
+        {
+            // Bot still walking across the lot at 1200 ticks (moved at 1180) must NOT be cancelled.
+            Assert.False(CoopBotCoordinator.IsRouteStalled(simTick: 1200, dispatchTick: 0, lastMovedTick: 1180));
+            // Bot stationary for >= 450 ticks IS stalled.
+            Assert.True(CoopBotCoordinator.IsRouteStalled(simTick: 600, dispatchTick: 100, lastMovedTick: 150));
+            // Safety ceiling at 2400 ticks cancels even if oscillating.
+            Assert.True(CoopBotCoordinator.IsRouteStalled(simTick: 2400, dispatchTick: 0, lastMovedTick: 2390));
+
+            // Shared-leader tables hard-exclude already claimed interaction IDs.
+            Assert.True(CoopBotCoordinator.ShouldSkipSlotCandidate(dedupByInteractionId: true, slotIdClaimed: true, slotOccupied: false));
+            Assert.False(CoopBotCoordinator.ShouldSkipSlotCandidate(dedupByInteractionId: false, slotIdClaimed: true, slotOccupied: false));
+            Assert.True(CoopBotCoordinator.ShouldSkipSlotCandidate(dedupByInteractionId: false, slotIdClaimed: false, slotOccupied: true));
+        }
+
+        // --- Phase 3C-2: Band / Jam Session Helper ---
+
+        [Theory]
+        [InlineData(0, -1)] // Buzz
+        [InlineData(1, 0)]  // Trumpet Do
+        [InlineData(2, 0)]  // Trumpet Re
+        [InlineData(3, 1)]  // Drums Mi
+        [InlineData(4, 1)]  // Drums Fa
+        [InlineData(5, 2)]  // Guitar So
+        [InlineData(6, 2)]  // Guitar La
+        [InlineData(7, 3)]  // Keyboard Ti
+        [InlineData(8, 3)]  // Keyboard Doh
+        [InlineData(9, -1)] // Invalid
+        public void BandBotHelper_GetInstrumentSlotForNote_MapsValidNotesAndRejectsBuzz(byte note, int expectedSlot)
+        {
+            Assert.Equal(expectedSlot, BandBotHelper.GetInstrumentSlotForNote(note));
+        }
+
+        [Fact]
+        public void BandBotHelper_TrySelectBotNote_VoteCopy_AndSpeedLock()
+        {
+            Assert.True(BandBotHelper.TrySelectBotNote(1, 4, out byte played));
+            Assert.Equal((byte)4, played);
+            Assert.False(BandBotHelper.TrySelectBotNote(2, 4, out _));
+            Assert.False(BandBotHelper.TrySelectBotNote(0, 0, out _)); // Never plays Buzz
+            Assert.False(BandBotHelper.TrySelectBotNote(0, null, out _));
+
+            // Bots must wait until the human votes, then mirror RockOn / SellOut.
+            Assert.False(BandBotHelper.TryChooseBotVote(null, out _));
+            Assert.True(BandBotHelper.TryChooseBotVote(true, out bool rockOn));
+            Assert.True(rockOn);
+            Assert.True(BandBotHelper.TryChooseBotVote(false, out bool sellOut));
+            Assert.False(sellOut);
+
+            // Speed lock applies ONLY in SoloOffline + EnableCoopBots + active Band session.
+            Assert.True(BandBotHelper.ShouldLockSpeedToNormal(true, true, true));
+            Assert.False(BandBotHelper.ShouldLockSpeedToNormal(false, true, true));
+            Assert.False(BandBotHelper.ShouldLockSpeedToNormal(true, false, true));
+            Assert.False(BandBotHelper.ShouldLockSpeedToNormal(true, true, false));
+        }
+
+        // --- Phase 3C-2: Nightclub JobLot Helper ---
+
+        [Theory]
+        [InlineData(4, 5)]
+        [InlineData(5, 4)]
+        [InlineData(1, 0)]
+        [InlineData(0, 0)]
+        public void NightclubBotHelper_GetPartnerJobId_PairsDJAndDancer(short humanJob, short expectedPartner)
+        {
+            Assert.Equal(expectedPartner, NightclubBotHelper.GetPartnerJobId(humanJob));
+        }
+
+        [Fact]
+        public void NightclubBotHelper_DJConvergesAndVariesForFreshness()
+        {
+            Assert.Equal("000", NightclubBotHelper.EncodeDJTarget(0));
+            Assert.Equal("333", NightclubBotHelper.EncodeDJTarget(63));
+            Assert.Equal("123", NightclubBotHelper.EncodeDJTarget(1 * 16 + 2 * 4 + 3));
+
+            string[] current = { "000", "000", "000", "000" };
+            int[] winning = { 1 * 16 + 2 * 4 + 3, 0, 0, 0 }; // "123", "000", "000", "000"
+
+            // Step-by-step convergence for category 0.
+            Assert.True(NightclubBotHelper.TryChooseNextDJButton(current, winning, varyForFreshness: false, 0, out string p1));
+            Assert.Equal("001", p1);
+            current[0] = "100";
+
+            Assert.True(NightclubBotHelper.TryChooseNextDJButton(current, winning, varyForFreshness: false, 0, out string p2));
+            Assert.Equal("012", p2);
+            current[0] = "120";
+
+            Assert.True(NightclubBotHelper.TryChooseNextDJButton(current, winning, varyForFreshness: false, 0, out string p3));
+            Assert.Equal("023", p3);
+            current[0] = "123";
+
+            // Already matched -> false when not varying, nudges last digit when varying.
+            Assert.False(NightclubBotHelper.TryChooseNextDJButton(current, winning, varyForFreshness: false, 0, out _));
+            Assert.True(NightclubBotHelper.TryChooseNextDJButton(current, winning, varyForFreshness: true, 0, out string vary));
+            Assert.Equal("020", vary);
+        }
+
+        [Fact]
+        public void NightclubBotHelper_DancerPrioritizesMissingAndEncodesOffset()
+        {
+            int[] winning = { 0, 12, 23 };
+            int[] correct = { 1, 0, 0 };
+
+            Assert.True(NightclubBotHelper.ChooseNextDanceButton(winning, correct, lastDancePattern: 12, out int p1, out string cmd1));
+            Assert.Equal(23, p1);
+            Assert.Equal("25", cmd1);
+
+            correct = new[] { 1, 1, 1 };
+            Assert.True(NightclubBotHelper.ChooseNextDanceButton(winning, correct, lastDancePattern: 0, out int p2, out string cmd2));
+            Assert.Equal(12, p2);
+            Assert.Equal("14", cmd2);
         }
     }
 }

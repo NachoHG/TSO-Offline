@@ -94,7 +94,7 @@ namespace FSO.Client.UI.Panels
                 checkboxTex,
                 252,
                 "Bots cooperativos (habilidad y mesas)",
-                "Hace que los NPCs te acompañen en estaciones de habilidad/dinero y completen mesas cooperativas (Code Cracker y Pizzería).",
+                "Acompaña en estaciones de habilidad/dinero y completa Code Cracker, Pizzería, Laberinto 2P, Banda y Club Nocturno.",
                 () => ApplyToggle(c => c.EnableCoopBots = !c.EnableCoopBots));
 
             (UnifiedClockCheck, _) = AddToggleRow(

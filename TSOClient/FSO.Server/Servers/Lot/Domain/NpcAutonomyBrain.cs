@@ -1443,7 +1443,22 @@ namespace FSO.Server.Servers.Lot.Domain
             else if (normName.Contains("clean") || normName.Contains("flush") || normName.Contains("water"))
                 score += 0.00025f;
 
-            if (!isPlayerFreeWill)
+            if (isPlayerFreeWill)
+            {
+                bool helpsBladder = DoesTargetHelpMotive(obj, null, normName, VMMotive.Bladder, isBed, isShowerOrTub);
+                bool helpsHunger = DoesTargetHelpMotive(obj, null, normName, VMMotive.Hunger, isBed, isShowerOrTub);
+                bool helpsEnergy = DoesTargetHelpMotive(obj, null, normName, VMMotive.Energy, isBed, isShowerOrTub);
+                bool helpsHygiene = DoesTargetHelpMotive(obj, null, normName, VMMotive.Hygiene, isBed, isShowerOrTub);
+                bool isLeisureOrSkill = IsLeisureOrSkillObjectStatic(obj, null, normName);
+                score *= GetPlayerSurvivalPriorityMultiplier(
+                    avatar.GetMotiveData(VMMotive.Bladder),
+                    avatar.GetMotiveData(VMMotive.Hunger),
+                    avatar.GetMotiveData(VMMotive.Energy),
+                    avatar.GetMotiveData(VMMotive.Hygiene),
+                    helpsBladder, helpsHunger, helpsEnergy, helpsHygiene,
+                    isLeisureOrSkill);
+            }
+            else
             {
                 score *= trait switch
                 {
@@ -1457,6 +1472,273 @@ namespace FSO.Server.Servers.Lot.Domain
             return score;
         }
 
+        internal static float GetPlayerSurvivalPriorityMultiplier(
+            short bladder,
+            short hunger,
+            short energy,
+            short hygiene,
+            bool helpsBladder,
+            bool helpsHunger,
+            bool helpsEnergy,
+            bool helpsHygiene,
+            bool isLeisureOrSkill)
+        {
+            int worstNeed = Math.Min(Math.Min(bladder, hunger), Math.Min(energy, hygiene));
+            bool helpsWorst = (worstNeed == bladder && helpsBladder)
+                || (worstNeed == hunger && helpsHunger)
+                || (worstNeed == energy && helpsEnergy)
+                || (worstNeed == hygiene && helpsHygiene);
+            bool helpsCritical = (bladder < -50 && helpsBladder)
+                || (hunger < -50 && helpsHunger)
+                || (energy < -50 && helpsEnergy)
+                || (hygiene < -50 && helpsHygiene);
+            bool helpsLow = (bladder < -25 && helpsBladder)
+                || (hunger < -25 && helpsHunger)
+                || (energy < -25 && helpsEnergy)
+                || (hygiene < -25 && helpsHygiene);
+            bool helpsModerate = (bladder < 0 && helpsBladder)
+                || (hunger < 0 && helpsHunger)
+                || (energy < 0 && helpsEnergy)
+                || (hygiene < 15 && helpsHygiene);
+
+            if (worstNeed < -50)
+            {
+                if (helpsCritical) return helpsWorst ? 24.0f : 18.0f;
+                if (helpsLow) return 4.0f;
+                if (isLeisureOrSkill) return 0.06f;
+                return 0.25f;
+            }
+
+            if (worstNeed < -25)
+            {
+                if (helpsLow) return helpsWorst ? 10.0f : 8.0f;
+                if (helpsModerate) return 2.0f;
+                if (isLeisureOrSkill) return 0.20f;
+                return 0.50f;
+            }
+
+            float mul = 1.0f;
+            if (helpsBladder && bladder < 20) mul *= bladder < 0 ? 3.0f : 1.8f;
+            if (helpsHunger && hunger < 20) mul *= hunger < 0 ? 3.0f : 1.8f;
+            if (helpsEnergy && energy < 35) mul *= energy < 0 ? 3.0f : 1.5f;
+            if (helpsHygiene && hygiene < 45) mul *= hygiene < 15 ? 2.5f : 1.4f;
+            return mul;
+        }
+
+        internal static bool ShouldCancelPlayerFreeWillAction(
+            bool isAutoAction,
+            long elapsedSimTicks,
+            bool isLeisureOrSkillAction,
+            short bladder,
+            short hunger,
+            short energy,
+            short hygiene,
+            short fun,
+            bool currentlyAddressingUrgentNeed,
+            out string reason,
+            bool isSleepingOrBedAction = false,
+            bool isStickyRelaxationAction = false,
+            short comfort = 50)
+        {
+            reason = null;
+            if (!isAutoAction)
+                return false;
+            if (elapsedSimTicks < 180)
+                return false;
+
+            if (isSleepingOrBedAction)
+            {
+                if (energy >= 95)
+                {
+                    reason = "energy_full";
+                    return true;
+                }
+                if ((bladder < -60 || hunger < -60) && energy >= 35)
+                {
+                    reason = "sleep_vital_emergency";
+                    return true;
+                }
+                if (currentlyAddressingUrgentNeed)
+                    return false;
+            }
+
+            if (isStickyRelaxationAction)
+            {
+                if (bladder < -30 || hunger < -30 || energy < -30)
+                {
+                    reason = "urgent_vital_need";
+                    return true;
+                }
+                if (fun >= 85 && comfort >= 85 && elapsedSimTicks >= 300)
+                {
+                    reason = "relax_motives_full";
+                    return true;
+                }
+                if (elapsedSimTicks >= 900 && (hygiene >= 80 || comfort >= 85 || fun >= 85))
+                {
+                    reason = "relax_overstayed";
+                    return true;
+                }
+            }
+
+            if (currentlyAddressingUrgentNeed)
+                return false;
+
+            if (bladder < -30 || hunger < -30 || energy < -30 || hygiene < -30)
+            {
+                reason = "urgent_vital_need";
+                return true;
+            }
+
+            if (isLeisureOrSkillAction)
+            {
+                if (fun >= 85 && elapsedSimTicks >= 300)
+                {
+                    reason = "fun_full";
+                    return true;
+                }
+                if (elapsedSimTicks >= 900 && (bladder < -10 || hunger < -10 || energy < -10 || hygiene < -10))
+                {
+                    reason = "overstayed_with_low_need";
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal static bool IsHotTubObject(VMEntity obj)
+        {
+            if (obj == null)
+                return false;
+            string text = GetObjectSearchText(obj);
+            return text.Contains("hot tub")
+                || text.Contains("hottub")
+                || text.Contains("jacuzzi")
+                || text.Contains("whirlpool");
+        }
+
+        internal static bool IsStickyRelaxationObject(VMEntity obj, string normActionName = null)
+        {
+            if (IsHotTubObject(obj))
+                return true;
+            if (obj != null && (IsBedObject(obj) || IsCookingOrFoodObject(obj)))
+                return false;
+
+            string norm = normActionName ?? string.Empty;
+            if (norm.Contains("eat") || norm.Contains("meal") || norm.Contains("snack"))
+                return false;
+
+            if (obj != null)
+            {
+                string text = GetObjectSearchText(obj);
+                if (text.Contains("sofa") || text.Contains("couch") || text.Contains("loveseat")
+                    || text.Contains("chair") || text.Contains("recliner") || text.Contains("lounger")
+                    || text.Contains("hammock"))
+                {
+                    return true;
+                }
+
+                var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
+                if (objDef != null && (objDef.FunctionFlags & 1) != 0)
+                    return true;
+            }
+
+            return norm.Contains("sit") || norm.Contains("relax") || norm.Contains("soak")
+                || norm.Contains("lounge") || norm.Contains("get in");
+        }
+
+        internal bool IsLeisureOrSkillObject(VMEntity obj, TTABInteraction entry = null, string normActionName = null)
+        {
+            if (obj != null && ClassifyCoopStation(obj) != CoopStationCategory.None)
+                return true;
+            return IsLeisureOrSkillObjectStatic(obj, entry, normActionName);
+        }
+
+        internal static bool IsLeisureOrSkillObjectStatic(VMEntity obj, TTABInteraction entry = null, string normActionName = null)
+        {
+            var objDef = obj?.MasterDefinition ?? obj?.Object?.OBJ;
+            if (objDef != null)
+            {
+                if (objDef.RatingFun > 0 || objDef.RatingSkillFlags != 0)
+                    return true;
+            }
+
+            if (entry != null && AdvertisesPositiveMotive(entry, VMMotive.Fun))
+                return true;
+
+            if (obj != null)
+            {
+                uint guid = objDef?.GUID ?? 0;
+                if (guid != 0 && PayoutStationGuidMap.ContainsKey(guid))
+                    return true;
+
+                string text = GetObjectSearchText(obj);
+                if (text.Contains("computer") || text.Contains("pc") || text.Contains("tv")
+                    || text.Contains("television") || text.Contains("pinball") || text.Contains("arcade")
+                    || text.Contains("chess") || text.Contains("piano") || text.Contains("guitar")
+                    || text.Contains("easel") || text.Contains("bookcase") || text.Contains("bookshelf")
+                    || text.Contains("stereo") || text.Contains("telescope") || text.Contains("bench")
+                    || text.Contains("mirror") || text.Contains("typewriter") || text.Contains("chalkboard")
+                    || text.Contains("gnome") || text.Contains("potion") || text.Contains("aquarium"))
+                {
+                    return true;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(normActionName))
+            {
+                if (normActionName.Contains("play") || normActionName.Contains("watch")
+                    || normActionName.Contains("practice") || normActionName.Contains("paint")
+                    || normActionName.Contains("read") || normActionName.Contains("browse")
+                    || normActionName.Contains("surf") || normActionName.Contains("game")
+                    || normActionName.Contains("dance") || normActionName.Contains("study")
+                    || normActionName.Contains("write") || normActionName.Contains("work out")
+                    || normActionName.Contains("exercise"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal static bool DoesTargetHelpMotive(
+            VMEntity obj,
+            TTABInteraction entry,
+            string normActionName,
+            VMMotive motive,
+            bool isBed,
+            bool isShowerOrTub)
+        {
+            if (entry != null && AdvertisesPositiveMotive(entry, motive))
+                return true;
+
+            var objDef = obj?.MasterDefinition ?? obj?.Object?.OBJ;
+            string text = obj != null ? GetObjectSearchText(obj) : string.Empty;
+            string norm = normActionName ?? string.Empty;
+
+            return motive switch
+            {
+                VMMotive.Bladder => (objDef != null && objDef.RatingBladder > 0)
+                    || text.Contains("toilet") || text.Contains("urinal")
+                    || (norm.Contains("use") && text.Contains("toilet")),
+                VMMotive.Hunger => IsCookingOrFoodObject(obj)
+                    || norm.Contains("eat") || norm.Contains("snack") || norm.Contains("meal")
+                    || norm.Contains("cook") || norm.Contains("serve") || norm.Contains("drink"),
+                VMMotive.Energy => isBed
+                    || (objDef != null && objDef.RatingEnergy > 0)
+                    || norm.Contains("sleep") || norm.Contains("nap")
+                    || norm.Contains("espresso") || norm.Contains("coffee"),
+                VMMotive.Hygiene => !IsHotTubObject(obj)
+                    && (isShowerOrTub
+                        || (objDef != null && objDef.RatingHygiene > 0)
+                        || norm.Contains("shower") || norm.Contains("bath") || norm.Contains("bathe")
+                        || norm.Contains("wash") || norm.Contains("brush")),
+                _ => false,
+            };
+        }
+
         private static float GetPlayerNeedBoostMultiplier(
             VMAvatar human,
             VMEntity obj,
@@ -1464,22 +1746,19 @@ namespace FSO.Server.Servers.Lot.Domain
             bool isBed,
             bool isShowerOrTub)
         {
-            float mul = 1.0f;
-            short energy = human.GetMotiveData(VMMotive.Energy);
-            short hygiene = human.GetMotiveData(VMMotive.Hygiene);
-            short bladder = human.GetMotiveData(VMMotive.Bladder);
-            short hunger = human.GetMotiveData(VMMotive.Hunger);
+            bool helpsBladder = DoesTargetHelpMotive(obj, entry, null, VMMotive.Bladder, isBed, isShowerOrTub);
+            bool helpsHunger = DoesTargetHelpMotive(obj, entry, null, VMMotive.Hunger, isBed, isShowerOrTub);
+            bool helpsEnergy = DoesTargetHelpMotive(obj, entry, null, VMMotive.Energy, isBed, isShowerOrTub);
+            bool helpsHygiene = DoesTargetHelpMotive(obj, entry, null, VMMotive.Hygiene, isBed, isShowerOrTub);
+            bool isLeisureOrSkill = IsLeisureOrSkillObjectStatic(obj, entry, null);
 
-            if (isBed && energy < 35)
-                mul *= energy < 15 ? 2.2f : 1.35f;
-            if (isShowerOrTub && hygiene < 50)
-                mul *= hygiene < 20 ? 2.0f : 1.3f;
-            if (bladder < 20 && AdvertisesPositiveMotive(entry, VMMotive.Bladder))
-                mul *= 2.0f;
-            if (hunger < 20 && AdvertisesPositiveMotive(entry, VMMotive.Hunger))
-                mul *= 2.0f;
-
-            return mul;
+            return GetPlayerSurvivalPriorityMultiplier(
+                human.GetMotiveData(VMMotive.Bladder),
+                human.GetMotiveData(VMMotive.Hunger),
+                human.GetMotiveData(VMMotive.Energy),
+                human.GetMotiveData(VMMotive.Hygiene),
+                helpsBladder, helpsHunger, helpsEnergy, helpsHygiene,
+                isLeisureOrSkill);
         }
 
         internal static bool IsFriendlySocialWhitelisted(string interactionName)

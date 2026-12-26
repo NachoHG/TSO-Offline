@@ -191,5 +191,35 @@ namespace FSO.SoloOffline.Tests
             Assert.InRange(state.Seconds, 0, 59);
             Assert.True(state.Year >= 1997);
         }
+
+        [Theory]
+        [InlineData(0, 0, 0)]
+        [InlineData(7, 5, 12)]
+        [InlineData(19, 0, 0)]
+        [InlineData(20, 28, 36)]
+        [InlineData(23, 59, 48)]
+        public void ComputeAlignedUtcStartTicks_RoundTripsThroughTSOTime(int h, int m, int s)
+        {
+            var refDate = new DateTime(2026, 6, 15, 0, 0, 0, DateTimeKind.Utc);
+            long ticks = SoloOfflineClock.ComputeAlignedUtcStartTicks(h, m, s, refDate);
+            var dt = new DateTime(ticks, DateTimeKind.Utc);
+
+            var tso = TSOTime.FromUTC(dt);
+            Assert.Equal(h, tso.Item1);
+            Assert.Equal(m, tso.Item2);
+            Assert.Equal(s, tso.Item3);
+        }
+
+        [Fact]
+        public void ComputeAlignedUtcStartTicks_AdvancesOneTsoHourPer300SecondsAndWrapsMidnight()
+        {
+            var refDate = new DateTime(2026, 6, 15, 0, 0, 0, DateTimeKind.Utc);
+            long nightTicks = SoloOfflineClock.ComputeAlignedUtcStartTicks(23, 0, 0, refDate);
+            var afterOneHour = new DateTime(nightTicks, DateTimeKind.Utc).AddSeconds(9000 / 30.0);
+
+            var tso = TSOTime.FromUTC(afterOneHour);
+            Assert.Equal(0, tso.Item1);
+            Assert.Equal(0, tso.Item2);
+        }
     }
 }

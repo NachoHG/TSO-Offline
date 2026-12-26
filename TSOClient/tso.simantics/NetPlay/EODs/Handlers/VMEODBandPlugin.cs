@@ -22,6 +22,23 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
         private int TimerFrames;
         private decimal CombinedSkillAmount;
         private int[] PayoutScheme;
+        private int _sequenceGen;
+
+        public VMEODBandStates CurrentState => State;
+        public VMEODBandStates CurrentNoteState => NoteState;
+        public VMEODClient[] LobbyPlayers => Lobby?.Players;
+        public int CurrentNoteIndex => CurrentNote;
+        public int CurrentSongLen => CurrentSongLength;
+        public byte? CurrentExpectedNote => (Song != null && CurrentNote >= 0 && CurrentNote < Song.Count) ? (byte?)Song[CurrentNote] : null;
+        public int RemainingUITimer => UITimer;
+        public int SequenceGeneration => _sequenceGen;
+
+        public VMEODBandSlot GetSlotState(int slot)
+        {
+            if (Lobby == null || slot < 0 || slot >= 4)
+                return null;
+            return Lobby.GetSlotData(slot);
+        }
 
         public const int PRESHOW_TIMER_DEFAULT = 10;
         public const int DECISION_TIMER_DEFAULT = 10;
@@ -86,6 +103,8 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
         public override void OnDisconnection(VMEODClient client)
         {
             Lobby.Leave(client);
+            if (!Lobby.IsFull())
+                SequenceTimer?.Stop();
             EnqueueGotoState(VMEODBandStates.Lobby);
             base.OnDisconnection(client);
         }
@@ -158,11 +177,13 @@ namespace FSO.SimAntics.NetPlay.EODs.Handlers
             else
             {
                 State = newState;
+                _sequenceGen++;
 
                 switch (State)
                 {
                     case VMEODBandStates.Lobby:
                         {
+                            SequenceTimer?.Stop();
                             SetTimer(-1);
                             break;
                         }

@@ -1,5 +1,10 @@
 using FSO.Common;
+using FSO.Common.Enum;
+using FSO.Common.Utils;
 using FSO.LotView.Model;
+using FSO.Server.Database.DA.Lots;
+using FSO.Server.Protocol.Gluon.Model;
+using FSO.Server.Servers.Lot;
 using FSO.Server.Servers.Lot.Domain;
 using FSO.Server.Utils;
 using FSO.SimAntics;
@@ -9,8 +14,10 @@ using FSO.SimAntics.Model;
 using FSO.SimAntics.Model.TSOPlatform;
 using FSO.SimAntics.NetPlay.Drivers;
 using FSO.SimAntics.NetPlay.EODs.Handlers;
+using FSO.SimAntics.NetPlay.EODs.Utils;
 using FSO.SimAntics.NetPlay.Model;
 using FSO.SimAntics.NetPlay.Model.Commands;
+using Microsoft.Xna.Framework;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -303,7 +310,7 @@ namespace FSO.SoloOffline.Tests
                     allNames.Add($"[{target.ObjectID}:{target.Object?.OBJ?.ChunkLabel}] {item.Name} (id={item.ID},p0={item.Param0})");
                     string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
                     if (string.IsNullOrEmpty(norm) || NpcAutonomyBrain.IsPassiveDecorInteraction(norm)) continue;
-                    if (norm.Contains("sell") || norm.Contains("buy") || norm.Contains("delete") || norm.Contains("learn")) continue;
+                    if (norm.StartsWith("*") || norm.Contains("sell") || norm.Contains("buy") || norm.Contains("delete") || norm.Contains("learn")) continue;
 
                     int score = norm.Contains("work") || norm.Contains("play") || norm.Contains("join")
                         || norm.Contains("bake") || norm.Contains("cook") || norm.Contains("body")
@@ -625,6 +632,596 @@ namespace FSO.SoloOffline.Tests
             }
             Assert.DoesNotContain(reloaded.Entities.OfType<VMAvatar>(), a =>
                 a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+        }
+
+        private const uint GUID_MAZE_TWO_PERSON = 0x6A245660;
+        private const uint GUID_BAND_OBJECT = 0xBA378B65;
+        private const uint GUID_NC_DJ_STATION = 0x9E701559;
+
+        private static void ClearRingAround(VM vm, VMEntity leader, int margin = 2)
+        {
+            var tiles = leader.MultitileGroup?.Objects ?? new List<VMEntity> { leader };
+            int minX = tiles.Min(o => o.Position.TileX) - margin;
+            int maxX = tiles.Max(o => o.Position.TileX) + margin;
+            int minY = tiles.Min(o => o.Position.TileY) - margin;
+            int maxY = tiles.Max(o => o.Position.TileY) + margin;
+            var blockers = vm.Entities.OfType<VMGameObject>()
+                .Where(go => !go.Dead && go.Position != LotTilePos.OUT_OF_WORLD
+                    && (go.MultitileGroup == null || go.MultitileGroup != leader.MultitileGroup)
+                    && go.Position.TileX >= minX && go.Position.TileX <= maxX
+                    && go.Position.TileY >= minY && go.Position.TileY <= maxY
+                    && (((go.MasterDefinition ?? go.Object?.OBJ)?.GUID ?? 0) != GUID_NPC_CONTROLLER))
+                .ToList();
+            foreach (var b in blockers)
+                if (!b.Dead) b.Delete(true, vm.Context);
+            vm.Context.Architecture.SignalAllDirty();
+        }
+
+        private static void SeedTempNpcPool(TestSqliteDbHelper db)
+        {
+            var seedCfg = new ArchiveConfiguration
+            {
+                Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
+                SoloOffline = new SoloOfflineConfig { Enabled = true, EnableNpcNeighbors = true, NpcCatalogSize = 8 }
+            };
+            ulong[] dummyHeads = { 1468878815245 };
+            ulong[] dummyBodies = { 5811090718733 };
+            Assert.NotNull(SoloNpcSeeder.EnsureSeededWithOutfitPools(db.DaFactory, dummyHeads, dummyBodies, dummyHeads, dummyBodies, 1, seedCfg));
+        }
+
+        private void LoadEmptyLotVm(out VM vm, LotCategory category = LotCategory.money)
+        {
+            _fixture.EnsureReady();
+            string bpPath = Path.Combine(AppContext.BaseDirectory, "Content", "Blueprints", "empty_lot_fso.xml");
+            Assert.True(File.Exists(bpPath), $"Missing empty lot blueprint: {bpPath}");
+
+            VM.UseWorld = false;
+            var driver = new VMServerDriver(new VMTSOGlobalLinkStub()) { TicksPerPacket = 1 };
+            vm = new VM(new VMContext(null), driver, new VMNullHeadlineProvider());
+            vm.Init();
+
+            vm.SendCommand(new VMBlueprintRestoreCmd
+            {
+                JobLevel = -1,
+                XMLData = File.ReadAllBytes(bpPath),
+                FloorClipX = 0,
+                FloorClipY = 0,
+                FloorClipWidth = 0,
+                FloorClipHeight = 0,
+                OffsetX = 0,
+                OffsetY = 0,
+                TargetSize = 0
+            });
+            vm.Tick();
+
+            vm.TSOState.Name = "TEST COOP LOT";
+            vm.TSOState.PropertyCategory = (byte)category;
+            vm.TSOState.Flags |= VMTSOLotStateFlags.SoloOffline;
+            vm.TSOState.OwnerID = HeadlessVmFixture.OWNER_ID;
+            vm.TSOState.Roommates = new HashSet<uint> { HeadlessVmFixture.OWNER_ID, HeadlessVmFixture.ROOMMATE_ID };
+            vm.TSOState.BuildRoommates = new HashSet<uint> { HeadlessVmFixture.OWNER_ID, HeadlessVmFixture.ROOMMATE_ID };
+            vm.AllowSpeedControl = true;
+            vm.SpeedMultiplier = 1;
+            vm.Context.Clock.Hours = 11;
+            vm.Context.Clock.Minutes = 0;
+            vm.Context.Clock.TicksPerMinute = 150;
+            vm.MyUID = uint.MaxValue - 1;
+
+            for (int t = 0; t < 20; t++)
+                vm.Tick();
+        }
+
+        [Fact]
+        public void Headless_MazeTwoPerson_ResetFixAndCharismaBotSolvesStepByStep()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            SeedTempNpcPool(db);
+
+            // Two Person Job Object - Maze (0x6A245660) has LotCategories = 0xD0 (services | skills | welcome).
+            LoadEmptyLotVm(out var vm, LotCategory.skills);
+
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+            for (int t = 0; t < 60; t++) vm.Tick();
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+            human.SetPersonData(VMPersonDataVariable.LogicSkill, 300);
+            human.SetPersonData(VMPersonDataVariable.CharismaSkill, 300);
+
+            var mazeCreated = vm.Context.CreateObjectInstance(GUID_MAZE_TWO_PERSON, LotTilePos.FromBigTile(32, 32, 1), Direction.NORTH);
+            Assert.NotNull(mazeCreated);
+            var mazeLeader = mazeCreated.BaseObject.MultitileGroup?.GetInteractionGroupLeader(mazeCreated.BaseObject) ?? mazeCreated.BaseObject;
+            vm.Context.Architecture.SignalAllDirty();
+            // Let Maze Main BHAV initialize before querying pie menu.
+            for (int t = 0; t < 30; t++) vm.Tick();
+
+            // Specifically join the Logic station so the bot takes the Charisma runner role.
+            var mazeObjs = mazeLeader.MultitileGroup?.Objects ?? new List<VMEntity> { mazeLeader };
+            VMEntity joinObj = null;
+            VMPieMenuInteraction joinItem = null;
+            var allNames = new List<string>();
+            foreach (var tile in mazeObjs)
+            {
+                if (tile == null || tile.Dead || tile.TreeTable == null) continue;
+                var menu = tile.GetPieMenu(vm, human, false, false);
+                if (menu == null) continue;
+                foreach (var item in menu)
+                {
+                    if (item == null || item.IsTooltip || item.Entry == null) continue;
+                    allNames.Add($"[{tile.ObjectID}:{tile.Object?.OBJ?.ChunkLabel}] {item.Name} (id={item.ID},p0={item.Param0})");
+                    string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
+                    if (norm.Contains("logic") && !norm.Contains("learn"))
+                    {
+                        joinObj = tile.MultitileGroup?.GetInteractionGroupLeader(tile) ?? tile;
+                        joinItem = item;
+                        break;
+                    }
+                }
+                if (joinItem != null) break;
+            }
+            string verifyDiag = "no-join";
+            if (joinItem == null)
+            {
+                Assert.True(DispatchFirstValidStationJoin(vm, human, mazeLeader, out string fallbackDiag), $"Could not join Maze: {fallbackDiag}");
+                verifyDiag = fallbackDiag;
+            }
+            else
+            {
+                var cmd = new VMNetInteractionCmd
+                {
+                    ActorUID = human.PersistID,
+                    CalleeID = joinObj.ObjectID,
+                    Interaction = joinItem.ID,
+                    Param0 = joinItem.Param0,
+                    Global = joinItem.Global,
+                };
+                Assert.True(cmd.Verify(vm, human));
+                vm.ForwardCommand(cmd);
+                verifyDiag = $"join=[{joinObj.ObjectID}] '{joinItem.Name}'";
+            }
+
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 1, maxResidentialNpcs: 1);
+
+            VMEODTwoPersonJobObjectMazePlugin mazePlugin = null;
+            for (int t = 0; t < 2400; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                mazePlugin ??= vm.EODHost?.GetFirstHandler<VMEODTwoPersonJobObjectMazePlugin>();
+                if (mazePlugin != null && mazePlugin.CurrentState == VMEODTwoPersonJobObjectMazePluginStates.Solving)
+                    break;
+            }
+
+            Assert.True(mazePlugin != null, $"Maze plugin never started ({verifyDiag}; menu=[{string.Join(" | ", allNames)}]).");
+            Assert.True(mazePlugin.IsMazeGenerated, "Expected upstream Reset() bugfix to keep maze generated.");
+            Assert.Equal(VMEODTwoPersonJobObjectMazePluginStates.Solving, mazePlugin.CurrentState);
+            Assert.NotNull(mazePlugin.LogicClient?.Avatar);
+            Assert.NotNull(mazePlugin.CharismaClient?.Avatar);
+
+            int startDist = mazePlugin.GetRemainingDirectionsToExit().Count;
+            int minDist = startDist;
+            for (int t = 0; t < 400; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                if (mazePlugin.IsMazeSolved) { minDist = 0; break; }
+                int d = mazePlugin.GetRemainingDirectionsToExit().Count;
+                if (d < minDist) minDist = d;
+                if (minDist <= Math.Max(0, startDist - 3)) break;
+            }
+            Assert.True(minDist < startDist, $"Expected Charisma bot to advance closer to exit (startDist={startDist}, minDist={minDist}).");
+
+            npcManager.DespawnAllForShutdown(vm);
+            Assert.False(npcManager.HasActiveCoopSession);
+            Assert.DoesNotContain(vm.Context.ObjectQueries.AvatarsByPersist.Values, a =>
+                a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+        }
+
+        [Fact]
+        public void Headless_BandJamSession_JoinsThreeBotsLocksSpeedTo1xAndCleansUp()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            SeedTempNpcPool(db);
+
+            LoadEmptyLotVm(out var vm, LotCategory.money);
+
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+            for (int t = 0; t < 60; t++) vm.Tick();
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+            // Give human band skills (level 3) so skill-gated instrument stations appear in the pie menu.
+            human.SetPersonData(VMPersonDataVariable.CharismaSkill, 300);
+            human.SetPersonData(VMPersonDataVariable.BodySkill, 300);
+            human.SetPersonData(VMPersonDataVariable.CreativitySkill, 300);
+            human.SetPersonData(VMPersonDataVariable.LogicSkill, 300);
+
+            var bandCreated = vm.Context.CreateObjectInstance(GUID_BAND_OBJECT, LotTilePos.FromBigTile(32, 32, 1), Direction.NORTH);
+            Assert.NotNull(bandCreated);
+            var bandLeader = bandCreated.BaseObject.MultitileGroup?.GetInteractionGroupLeader(bandCreated.BaseObject) ?? bandCreated.BaseObject;
+            vm.Context.Architecture.SignalAllDirty();
+            // Let Band Main BHAV initialize before querying pie menu.
+            for (int t = 0; t < 30; t++) vm.Tick();
+
+            Assert.True(DispatchFirstValidStationJoin(vm, human, bandLeader, out string bandJoinDiag), $"Could not join Band: {bandJoinDiag} | disabled={((VMGameObject)bandLeader).Disabled}");
+
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 2, maxResidentialNpcs: 2);
+
+            VMEODBandPlugin bandPlugin = null;
+            for (int t = 0; t < 3000; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                bandPlugin ??= vm.EODHost?.GetFirstHandler<VMEODBandPlugin>();
+                if (bandPlugin != null
+                    && bandPlugin.LobbyPlayers != null
+                    && bandPlugin.LobbyPlayers.Count(c => c?.Avatar != null) == 4
+                    && bandPlugin.CurrentState != VMEODBandStates.Lobby)
+                {
+                    break;
+                }
+            }
+
+            Assert.True(bandPlugin != null, $"Band plugin never started: {bandJoinDiag}");
+            Assert.Equal(4, bandPlugin.LobbyPlayers.Count(c => c?.Avatar != null));
+            Assert.True(npcManager.RequiresNormalSpeedLock, "Expected Band session to lock speed to 1x.");
+
+            // Leaving Band releases the speed lock and disconnects bots cleanly.
+            vm.EODHost.ForceDisconnect(human);
+            HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 15);
+            Assert.False(npcManager.RequiresNormalSpeedLock, "Expected speed lock to clear after leaving Band.");
+            Assert.False(npcManager.HasActiveCoopSession);
+
+            npcManager.DespawnAllForShutdown(vm);
+            Assert.DoesNotContain(vm.Context.ObjectQueries.AvatarsByPersist.Values, a =>
+                a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+        }
+
+        [Fact]
+        public void Headless_NightclubJobLot_SpawnsPartnerDancerOnMatchingGroupIDAndCleansUp()
+        {
+            _fixture.EnsureReady();
+            string bpPath = Path.Combine(AppContext.BaseDirectory, "Content", "Blueprints", "nightclub00_01.xml");
+            Assert.True(File.Exists(bpPath), $"Missing nightclub blueprint: {bpPath}");
+
+            using var db = _fixture.CreateSeededLotDb(out _);
+            SeedTempNpcPool(db);
+
+            VM.UseWorld = false;
+            var driver = new VMServerDriver(new VMTSOGlobalLinkStub()) { TicksPerPacket = 1 };
+            var vm = new VM(new VMContext(null), driver, new VMNullHeadlineProvider());
+            vm.Init();
+
+            var floorClip = new Rectangle(8, 8, 56 - 8, 56 - 8);
+            vm.SendCommand(new VMBlueprintRestoreCmd
+            {
+                JobLevel = 0,
+                XMLData = File.ReadAllBytes(bpPath),
+                FloorClipX = floorClip.X,
+                FloorClipY = floorClip.Y,
+                FloorClipWidth = floorClip.Width,
+                FloorClipHeight = floorClip.Height,
+                OffsetX = 7,
+                OffsetY = 14,
+                TargetSize = 77
+            });
+            vm.Tick();
+            vm.TSOState.Name = "{job:2:0}";
+            vm.TSOState.PropertyCategory = (byte)LotCategory.money;
+            vm.TSOState.Flags |= VMTSOLotStateFlags.SoloOffline;
+            vm.AllowSpeedControl = true;
+            vm.SpeedMultiplier = 1;
+            vm.MyUID = uint.MaxValue - 1;
+            for (int t = 0; t < 20; t++) vm.Tick();
+
+            // Join human avatar as Nightclub DJ (job 4, grade 0, validated worker).
+            using (var da = db.DaFactory.Get())
+            {
+                var ava = da.Avatars.Get(HeadlessVmFixture.HUMAN_VISITOR_ID);
+                var user = da.Users.GetById(ava.user_id);
+                var state = HeadlessVmFixture.BuildAvatarState(ava, user, [], [], [], []);
+                state.OnlineJobID = NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ;
+                state.OnlineJobInfo ??= new Dictionary<short, VMTSOJobInfo>();
+                state.OnlineJobInfo[NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ] = new VMTSOJobInfo
+                {
+                    Level = 0,
+                    Experience = 0,
+                    SickDays = 0,
+                    StatusFlags = 1,
+                };
+                state.AvatarFlags &= ~VMTSOAvatarFlags.SoloOfflineNpc;
+                vm.ForwardCommand(new VMNetSimJoinCmd
+                {
+                    ActorUID = HeadlessVmFixture.HUMAN_VISITOR_ID,
+                    AvatarState = state
+                });
+            }
+            for (int t = 0; t < 30; t++) vm.Tick();
+
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+
+            var jobLotPersist = new DbLot
+            {
+                lot_id = 0x221,
+                shard_id = 1,
+                location = 0x221,
+                category = LotCategory.money,
+                name = "{job:2:0}",
+                admit_mode = 4
+            };
+            var config = new LotServerConfiguration
+            {
+                Archive = new ArchiveConfiguration
+                {
+                    Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
+                    SoloOffline = new SoloOfflineConfig
+                    {
+                        Enabled = true,
+                        EnableNpcNeighbors = true,
+                        EnableCoopBots = true,
+                        EnableLotOwnerNpcs = true,
+                    }
+                }
+            };
+            var context = new LotContext
+            {
+                Id = 0x221,
+                DbId = 0x221,
+                ShardId = 1,
+                Action = ClaimAction.LOT_HOST
+            };
+            var actions = new Queue<Action>();
+            int saveCalls = 0;
+            var npcManager = new LotNpcManager(
+                db.DaFactory,
+                new StubLotHost(),
+                config,
+                context,
+                jobLotPersist,
+                isJobLot: true,
+                isTransientLot: false,
+                isUnownedLot: false,
+                HeadlessVmFixture.BuildAvatarState,
+                (_, _) => saveCalls++,
+                action => actions.Enqueue(action));
+
+            // Wait for proactive partner bot spawn and verify complementary Dancer job ID.
+            VMAvatar partnerBot = null;
+            for (int t = 0; t < 120; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                partnerBot = vm.Context.ObjectQueries.AvatarsByPersist.Values
+                    .FirstOrDefault(a => a.PersistID != human.PersistID
+                        && a.TSOState is VMTSOAvatarState tso
+                        && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+                if (partnerBot != null) break;
+            }
+            Assert.NotNull(partnerBot);
+            Assert.Equal(NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER, partnerBot.GetPersonData(VMPersonDataVariable.OnlineJobID));
+
+            // Human joins a DJ Station; verify bot routes to the matching GroupID Dance Platform.
+            var djStation = vm.Entities.OfType<VMGameObject>()
+                .FirstOrDefault(e => !e.Dead && e.Position != LotTilePos.OUT_OF_WORLD && ((e.MasterDefinition ?? e.Object?.OBJ)?.GUID ?? 0) == GUID_NC_DJ_STATION);
+            Assert.NotNull(djStation);
+            var djLeader = djStation.MultitileGroup?.GetInteractionGroupLeader(djStation) ?? djStation;
+            short targetGroup = djLeader.GetValue(VMStackObjectVariable.GroupID);
+
+            Assert.True(DispatchFirstValidStationJoin(vm, human, djLeader, out string djDiag), $"Could not join DJ station: {djDiag}");
+
+            VMEODDancePlatformPlugin botDancePlugin = null;
+            for (int t = 0; t < 1800; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                if (vm.EODHost != null && vm.EODHost.AvatarToEOD.TryGetValue(partnerBot.ObjectID, out var botSrv)
+                    && botSrv?.Handler is VMEODDancePlatformPlugin dp)
+                {
+                    botDancePlugin = dp;
+                    break;
+                }
+            }
+
+            Assert.True(botDancePlugin != null, $"Partner Dancer bot never joined Dance Platform for group {targetGroup} (human DJ diag: {djDiag}).");
+            Assert.Equal(targetGroup, botDancePlugin.GroupID);
+
+            // Shutdown on JobLot cleans up bot & EOD without overwriting DB via _saveAvatars.
+            npcManager.DespawnAllForShutdown(vm);
+            Assert.Equal(0, saveCalls);
+            Assert.DoesNotContain(vm.Context.ObjectQueries.AvatarsByPersist.Values, a =>
+                a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+        }
+
+        [Fact]
+        public void Headless_MazeManualChatCommand_ObeysImmediatelyAndPausesAutoSolver()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            SeedTempNpcPool(db);
+
+            LoadEmptyLotVm(out var vm, LotCategory.skills);
+
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+            for (int t = 0; t < 60; t++) vm.Tick();
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+            human.SetPersonData(VMPersonDataVariable.LogicSkill, 300);
+            human.SetPersonData(VMPersonDataVariable.CharismaSkill, 300);
+
+            var mazeCreated = vm.Context.CreateObjectInstance(GUID_MAZE_TWO_PERSON, LotTilePos.FromBigTile(32, 32, 1), Direction.NORTH);
+            Assert.NotNull(mazeCreated);
+            var mazeLeader = mazeCreated.BaseObject.MultitileGroup?.GetInteractionGroupLeader(mazeCreated.BaseObject) ?? mazeCreated.BaseObject;
+            vm.Context.Architecture.SignalAllDirty();
+            for (int t = 0; t < 30; t++) vm.Tick();
+
+            // Join Logic station so the bot controls Charisma.
+            var mazeObjs = mazeLeader.MultitileGroup?.Objects ?? new List<VMEntity> { mazeLeader };
+            VMEntity joinObj = null;
+            VMPieMenuInteraction joinItem = null;
+            foreach (var tile in mazeObjs)
+            {
+                if (tile == null || tile.Dead || tile.TreeTable == null) continue;
+                var menu = tile.GetPieMenu(vm, human, false, false);
+                if (menu == null) continue;
+                foreach (var item in menu)
+                {
+                    if (item == null || item.IsTooltip || item.Entry == null) continue;
+                    string norm = NpcAutonomyBrain.NormalizeInteractionName(item.Name);
+                    if (norm.Contains("logic") && !norm.Contains("learn"))
+                    {
+                        joinObj = tile.MultitileGroup?.GetInteractionGroupLeader(tile) ?? tile;
+                        joinItem = item;
+                        break;
+                    }
+                }
+                if (joinItem != null) break;
+            }
+            if (joinItem != null)
+            {
+                vm.ForwardCommand(new VMNetInteractionCmd
+                {
+                    ActorUID = human.PersistID,
+                    CalleeID = joinObj.ObjectID,
+                    Interaction = joinItem.ID,
+                    Param0 = joinItem.Param0,
+                    Global = joinItem.Global,
+                });
+            }
+            else
+            {
+                Assert.True(DispatchFirstValidStationJoin(vm, human, mazeLeader, out string diag), diag);
+            }
+
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 1, maxResidentialNpcs: 1);
+
+            VMEODTwoPersonJobObjectMazePlugin mazePlugin = null;
+            for (int t = 0; t < 2400; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                mazePlugin ??= vm.EODHost?.GetFirstHandler<VMEODTwoPersonJobObjectMazePlugin>();
+                if (mazePlugin != null && mazePlugin.CurrentState == VMEODTwoPersonJobObjectMazePluginStates.Solving)
+                    break;
+            }
+            Assert.NotNull(mazePlugin);
+            Assert.Equal(VMEODTwoPersonJobObjectMazePluginStates.Solving, mazePlugin.CurrentState);
+
+            var chatMessages = new List<string>();
+            vm.OnChatEvent += evt =>
+            {
+                if (evt?.Text != null && evt.Text.Length >= 2)
+                    chatMessages.Add(evt.Text[1]);
+            };
+
+            // Pick a valid open direction from the remaining path and send it via human chat.
+            var rem = mazePlugin.GetRemainingDirectionsToExit();
+            Assert.NotEmpty(rem);
+            var targetDir = rem[0];
+            string dirWord = targetDir switch
+            {
+                AbstractMazeCellCardinalDirections.North => "north",
+                AbstractMazeCellCardinalDirections.South => "south",
+                AbstractMazeCellCardinalDirections.East => "east",
+                _ => "west",
+            };
+            int rowBefore = mazePlugin.CurrentCharismaRow;
+            int colBefore = mazePlugin.CurrentCharismaCol;
+
+            npcManager.OnHumanChat(human.PersistID, dirWord);
+            HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 2);
+
+            int rowAfterCmd = mazePlugin.CurrentCharismaRow;
+            int colAfterCmd = mazePlugin.CurrentCharismaCol;
+            Assert.True(rowAfterCmd != rowBefore || colAfterCmd != colBefore || mazePlugin.IsMazeSolved,
+                $"Expected Charisma bot to obey manual chat '{dirWord}' immediately.");
+
+            if (!mazePlugin.IsMazeSolved)
+            {
+                // Advance 90 ticks (3 s) — well inside the 180-tick manual pause window.
+                // Auto-BFS MUST NOT move Charisma away from where the human sent it.
+                for (int t = 0; t < 90; t++)
+                    HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+
+                Assert.Equal(rowAfterCmd, mazePlugin.CurrentCharismaRow);
+                Assert.Equal(colAfterCmd, mazePlugin.CurrentCharismaCol);
+                Assert.Contains(chatMessages, m => m.StartsWith("Voy al ") || m.StartsWith("¡Pared al "));
+            }
+
+            npcManager.DespawnAllForShutdown(vm);
+            Assert.False(npcManager.HasActiveCoopSession);
+        }
+
+        [Fact]
+        public void Headless_JobControllerAndAlignedClock_WorkAtNightclubHours()
+        {
+            LoadEmptyLotVm(out var vm, LotCategory.residence);
+
+            // Verify Job Controller (0x3161BB5B) instantiates cleanly out-of-world.
+            var jc = vm.Context.CreateObjectInstance(0x3161BB5B, LotTilePos.OUT_OF_WORLD, Direction.NORTH);
+            Assert.NotNull(jc);
+            Assert.NotNull(jc.BaseObject);
+            Assert.Equal(0x3161BB5Bu, jc.BaseObject.Object.OBJ.GUID);
+
+            // Verify SoloOfflineClock aligned UTC ticks keep VMClock.UTCNow in sync with Clock.Hours/Minutes.
+            foreach (var (h, m) in new[] { (19, 0), (20, 28) })
+            {
+                long alignedUtc = SoloOfflineClock.ComputeAlignedUtcStartTicks(h, m, 0);
+                vm.ForwardCommand(new VMNetSetTimeCmd
+                {
+                    Hours = h,
+                    Minutes = m,
+                    Seconds = 0,
+                    UTCStart = alignedUtc
+                });
+                vm.Tick();
+
+                Assert.Equal(h, vm.Context.Clock.Hours);
+                Assert.Equal(m, vm.Context.Clock.Minutes);
+                var fromUtc = TSOTime.FromUTC(vm.Context.Clock.UTCNow);
+                Assert.Equal(h, fromUtc.Item1);
+                Assert.Equal(m, fromUtc.Item2);
+            }
+        }
+
+        [Fact]
+        public void Headless_PlayerFreeWill_NeverCancelsManualOrderInRealVm()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            LoadEmptyLotVm(out var vm, LotCategory.residence);
+
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+            for (int t = 0; t < 40; t++) vm.Tick();
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+
+            var easelCreated = vm.Context.CreateObjectInstance(0x9FB223CE, LotTilePos.FromBigTile(32, 32, 1), Direction.NORTH);
+            Assert.NotNull(easelCreated);
+            var easel = easelCreated.BaseObject.MultitileGroup?.GetInteractionGroupLeader(easelCreated.BaseObject) ?? easelCreated.BaseObject;
+            vm.Context.Architecture.SignalAllDirty();
+            for (int t = 0; t < 20; t++) vm.Tick();
+
+            // Human manually starts painting.
+            Assert.True(DispatchFirstValidStationJoin(vm, human, easel, out string diag), $"Could not start easel manually: {diag}");
+            for (int t = 0; t < 10; t++) vm.Tick();
+
+            int manualCountBefore = human.Thread.Queue.Count(q =>
+                q != null && q.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle && q.Priority > (short)FSO.SimAntics.Engine.VMQueuePriority.Idle);
+            Assert.True(manualCountBefore >= 1, "Expected manual easel action in queue.");
+
+            // Drop all vital motives to critical levels.
+            human.SetMotiveData(VMMotive.Bladder, -85);
+            human.SetMotiveData(VMMotive.Hunger, -85);
+            human.SetMotiveData(VMMotive.Energy, -85);
+            human.SetMotiveData(VMMotive.Hygiene, -85);
+
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 0, maxResidentialNpcs: 0);
+
+            // Tick past the cancel-check threshold and dwelling time; manual action MUST NOT be cancelled.
+            for (int t = 0; t < 240; t++)
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+
+            Assert.False(npcManager.TryInterruptStalePlayerFreeWillAction(vm, human));
+            int manualCountAfter = human.Thread.Queue.Count(q =>
+                q != null && q.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle && q.Priority > (short)FSO.SimAntics.Engine.VMQueuePriority.Idle);
+            Assert.True(manualCountAfter >= 1, "Manual player action must never be cancelled by PlayerFreeWill.");
+
+            npcManager.DespawnAllForShutdown(vm);
         }
     }
 }
