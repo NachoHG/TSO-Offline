@@ -148,6 +148,11 @@ namespace FSO.Server.Servers.Lot.Domain
         private int _appliedSkillMul = 1;
         private bool _appliedRemoveSoloPenalty;
         private bool _lastBandSpeedLock;
+
+        private const int MAX_NPC_MANAGER_FAILURES = 5;
+        private int _npcManagerFailures;
+        private bool _npcManagerDisabled;
+        private bool NpcManagerNeedsNormalSpeed => !_npcManagerDisabled && NpcManager?.RequiresNormalSpeedLock == true;
         private bool _appliedUnifiedClockActive;
         private bool _soloClockStateInitialized;
 
@@ -273,11 +278,49 @@ namespace FSO.Server.Servers.Lot.Domain
             return result;
         }
 
+        /// <summary>
+        /// Runs NPC neighbor code without letting an exception reach Run(), which would close the lot without saving it.
+        /// After several failures in a row the NPCs are sent home and stay disabled until the lot is closed.
+        /// </summary>
+        private bool TryRunNpcManager(Action<LotNpcManager> action)
+        {
+            if (NpcManager == null || _npcManagerDisabled) return false;
+            try
+            {
+                action(NpcManager);
+                return true;
+            }
+            catch (Exception e)
+            {
+                LOG.Error(e, "NPC neighbors failed on lot " + Context.DbId + " (" + (_npcManagerFailures + 1) + "/" + MAX_NPC_MANAGER_FAILURES + ").");
+                if (++_npcManagerFailures >= MAX_NPC_MANAGER_FAILURES)
+                {
+                    _npcManagerDisabled = true;
+                    LOG.Error("NPC neighbors disabled on lot " + Context.DbId + " until it is closed.");
+                    try
+                    {
+                        NpcManager.RequestAllLeave(Lot);
+                    }
+                    catch (Exception e2)
+                    {
+                        LOG.Error(e2, "Could not send the NPC neighbors home on lot " + Context.DbId + ".");
+                    }
+                }
+                return false;
+            }
+        }
+
+        private void TickNpcManager(int simTicksAdvanced)
+        {
+            if (TryRunNpcManager(npcs => npcs.Tick(Lot, ClientCount, IsSpectatorMode, simTicksAdvanced)))
+                _npcManagerFailures = 0;
+        }
+
         private void UpdateSoloOfflineState()
         {
             var lot = Lot;
             if (lot == null) return;
-            bool bandSpeedLock = NpcManager?.RequiresNormalSpeedLock == true;
+            bool bandSpeedLock = NpcManagerNeedsNormalSpeed;
             _lastBandSpeedLock = bandSpeedLock;
             bool canControlSpeed = SoloSpeedControlsEnabled && ClientCount <= 1 && !bandSpeedLock;
             lot.AllowSpeedControl = canControlSpeed;
@@ -1145,7 +1188,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 {
                     lock (LotThreadActions)
                     {
-                        LotThreadActions.Enqueue(action);
+                        LotThreadActions.Enqueue(() => TryRunNpcManager(_ => action()));
                     }
                 });
             NpcManager.OnLotReloaded();
@@ -1358,7 +1401,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 {
                     lock (LotThreadActions)
                     {
-                        LotThreadActions.Enqueue(() => NpcManager?.HandleAskForFood(Lot, foodCmd.ActorUID, foodCmd.TargetResidentUID));
+                        LotThreadActions.Enqueue(() => TryRunNpcManager(npcs => npcs.HandleAskForFood(Lot, foodCmd.ActorUID, foodCmd.TargetResidentUID)));
                     }
                 }
             }
@@ -1495,7 +1538,7 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 string msg = evt.Text != null && evt.Text.Length > 1 ? evt.Text[1] : null;
                 if (!string.IsNullOrEmpty(msg))
-                    NpcManager?.OnHumanChat(evt.SenderUID, msg);
+                    TryRunNpcManager(npcs => npcs.OnHumanChat(evt.SenderUID, msg));
             }
         }
 
@@ -1848,9 +1891,9 @@ namespace FSO.Server.Servers.Lot.Domain
                         }
                     }
 
-                    NpcManager?.Tick(Lot, ClientCount, IsSpectatorMode, simTicksAdvanced);
+                    TickNpcManager(simTicksAdvanced);
 
-                    bool bandSpeedLockNow = NpcManager?.RequiresNormalSpeedLock == true;
+                    bool bandSpeedLockNow = NpcManagerNeedsNormalSpeed;
                     if (bandSpeedLockNow != _lastBandSpeedLock)
                     {
                         UpdateSoloOfflineState();
@@ -2337,6 +2380,8 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 if (avatar != null && avatar.PersistID != 0 && (ignoreKill || avatar.KillTimeout == -1))
                 {
+                    //the nightclub partner bot only borrows its job for the shift. it must never reach the database.
+                    if (JobLot && ((avatar.TSOState as VMTSOAvatarState)?.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc) ?? false)) continue;
                     SaveAvatar(avatar);
                 }
             }
@@ -2385,6 +2430,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 bool wasEmpty = (ClientCount == 0);
                 ClientCount++;
                 int newClientCountJoin = ClientCount;
+                uint joinedAvatarId = session.AvatarId;
                 lock (LotThreadActions)
                 {
                     LotThreadActions.Enqueue(() =>
@@ -2394,7 +2440,7 @@ namespace FSO.Server.Servers.Lot.Domain
                         {
                             ResyncTime();
                         }
-                        NpcManager?.OnHumanCountChanged(Lot, newClientCountJoin);
+                        TryRunNpcManager(npcs => npcs.OnHumanCountChanged(Lot, newClientCountJoin, joinedAvatarId));
                     });
                 }
                 var avatar = da.Avatars.Get(session.AvatarId);
@@ -2945,7 +2991,7 @@ namespace FSO.Server.Servers.Lot.Domain
                         }
                     }
                     UpdateSoloOfflineState();
-                    NpcManager?.OnHumanCountChanged(Lot, newClientCountLeave);
+                    TryRunNpcManager(npcs => npcs.OnHumanCountChanged(Lot, newClientCountLeave));
                 });
             }
         }

@@ -500,7 +500,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private int BgTimeoutExpiredCount = 0;
         public uint LastActivity = Epoch.Now;
         private bool BgAlive = true;
-        private bool BgKilled;
+        private volatile bool BgKilled;
         private void _DigestBackground()
         {
             VM.UseWorld = false;
@@ -583,6 +583,35 @@ namespace FSO.Server.Servers.Lot.Domain
                     LastTaskRecv = Epoch.Now;
                 }
             }
+
+            DrainBackgroundTasks();
+        }
+
+        /// <summary>
+        /// Runs whatever was queued after the last batch was taken, so that the final lot/avatar saves
+        /// are not lost on a clean shutdown. A forced close (BgKilled) stops this before the next task.
+        /// </summary>
+        private void DrainBackgroundTasks()
+        {
+            while (!BgKilled)
+            {
+                Callback task;
+                lock (BackgroundTasks)
+                {
+                    if (BackgroundTasks.Count == 0) return;
+                    task = BackgroundTasks[0];
+                    BackgroundTasks.RemoveAt(0);
+                }
+
+                try
+                {
+                    task?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    LOG.Info("Background task failed on lot with dbid = " + Context.DbId + " while shutting down! (continuing)" + ex.ToString());
+                }
+            }
         }
 
         public void Message(IVoltronSession session, object message)
@@ -649,7 +678,11 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 SyncNumVisitors();
 
-                InBackground(() => Container.AvatarJoin(session));
+                InBackground(() =>
+                {
+                    //AvatarJoin waits for the lot to be active, which will never happen if it is already closing.
+                    if (BgAlive) Container.AvatarJoin(session);
+                });
                 return true;
             }
         }

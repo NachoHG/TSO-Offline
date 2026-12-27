@@ -44,12 +44,26 @@ namespace FSO.Server.Servers.Lot.Domain
         internal const long ROUTE_STALL_NO_MOVE_TICKS = 450; // 15 s truly stationary before cancelling a walk
         internal const long ROUTE_MAX_ABSOLUTE_TICKS = 2400; // 80 s absolute safety ceiling for any route
         private const int MAX_ROUTE_RETRIES = 3;
+        internal const long ROUTE_REPLACE_GRACE_TICKS = 150; // 5 s after the last failed attempt before sending the bot away
+        internal const int MAX_ROUTE_REPLACEMENTS = 3; // per session: beyond this the station is the problem, not the bot
         private const long TEMP_SPAWN_THROTTLE_TICKS = 45;
 
         internal static bool IsRouteStalled(long simTick, long dispatchTick, long lastMovedTick)
         {
             return (simTick - lastMovedTick) >= ROUTE_STALL_NO_MOVE_TICKS
                 || (simTick - dispatchTick) >= ROUTE_MAX_ABSOLUTE_TICKS;
+        }
+
+        internal static bool IsRouteCoolingDown(int attempts, long ticksSinceLastAttempt)
+        {
+            return attempts >= MAX_ROUTE_RETRIES && ticksSinceLastAttempt < ROUTE_RETRY_WAIT_TICKS;
+        }
+
+        internal static bool ShouldReplaceUnroutableBot(int attempts, long ticksSinceLastAttempt, int replacementsSoFar)
+        {
+            return attempts >= MAX_ROUTE_RETRIES
+                && ticksSinceLastAttempt >= ROUTE_REPLACE_GRACE_TICKS
+                && replacementsSoFar < MAX_ROUTE_REPLACEMENTS;
         }
 
         internal static bool ShouldSkipSlotCandidate(bool dedupByInteractionId, bool slotIdClaimed, bool slotOccupied)
@@ -102,6 +116,11 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private readonly HashSet<uint> _assignedBots = new();
         private readonly Dictionary<uint, StationClaim> _enRouteClaims = new();
+        // Attempts already spent by bots whose claim was released after a stall, so the count survives the release.
+        private readonly Dictionary<uint, (int Attempts, long Tick)> _stalledRoutes = new();
+        // Replaced bots, not to be recruited again until this tick.
+        private readonly Dictionary<uint, long> _unroutableUntilTick = new();
+        private int _routeReplacements;
 
         // Paper Chase solver state
         private readonly PaperChaseBotSolver _paperChaseSolver = new();
@@ -248,6 +267,7 @@ namespace FSO.Server.Servers.Lot.Domain
                     uint bid = dropped[i];
                     _assignedBots.Remove(bid);
                     _enRouteClaims.Remove(bid);
+                    _stalledRoutes.Remove(bid);
                     onBotReleased?.Invoke(bid);
                 }
             }
@@ -262,6 +282,8 @@ namespace FSO.Server.Servers.Lot.Domain
                     {
                         uint candId = candidates[i];
                         if (_assignedBots.Contains(candId) || !isValidBot(candId))
+                            continue;
+                        if (_unroutableUntilTick.TryGetValue(candId, out long blockedUntil) && simTick < blockedUntil)
                             continue;
 
                         cancelCasualActionForBot?.Invoke(candId);
@@ -284,7 +306,7 @@ namespace FSO.Server.Servers.Lot.Domain
             if (IsNightclubPlugin(_pluginId))
                 RouteNightclubPartnerBot(lot, server, simTick);
             else
-                RouteAssignedBotsToStations(lot, server, simTick);
+                RouteAssignedBotsToStations(lot, server, simTick, onBotReleased);
 
             // 5. Play the active EOD game.
             if (_pluginId == PLUGIN_PAPER_CHASE && server.Handler is VMEODPaperChasePlugin paperChase)
@@ -341,7 +363,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _lastTempSpawnRequestTick = simTick - TEMP_SPAWN_THROTTLE_TICKS;
 
             _assignedBots.Clear();
-            _enRouteClaims.Clear();
+            ClearAllRoutes();
 
             _paperChaseSolver.Reset();
             _lastPaperChaseRoundId = -1;
@@ -381,7 +403,40 @@ namespace FSO.Server.Servers.Lot.Domain
                 _pluginId, _tableObjId, _humanUid, _requiredBots);
         }
 
-        private void RouteAssignedBotsToStations(VM lot, VMEODServer server, long simTick)
+        private void ClearAllRoutes()
+        {
+            _enRouteClaims.Clear();
+            _stalledRoutes.Clear();
+            _unroutableUntilTick.Clear();
+            _routeReplacements = 0;
+        }
+
+        private bool TryGetLastRouteAttempt(uint botId, out int attempts, out long tick)
+        {
+            if (_enRouteClaims.TryGetValue(botId, out var claim))
+            {
+                attempts = claim.Retries;
+                tick = claim.DispatchTick;
+                return true;
+            }
+            bool stalled = _stalledRoutes.TryGetValue(botId, out var last);
+            attempts = last.Attempts;
+            tick = last.Tick;
+            return stalled;
+        }
+
+        private int NextRouteAttempt(uint botId)
+        {
+            return TryGetLastRouteAttempt(botId, out int attempts, out _) ? attempts + 1 : 1;
+        }
+
+        private void ClearRoute(uint botId)
+        {
+            _enRouteClaims.Remove(botId);
+            _stalledRoutes.Remove(botId);
+        }
+
+        private void RouteAssignedBotsToStations(VM lot, VMEODServer server, long simTick, Action<uint> onBotReleased)
         {
             var tableObj = server.Object;
             if (tableObj == null || tableObj.Dead)
@@ -397,7 +452,8 @@ namespace FSO.Server.Servers.Lot.Domain
 
             void CollectGroup(VMEntity root)
             {
-                if (root == null || root.Dead) return;
+                // On some tables (Pizza Maker) the invoker is the Sim itself, which is not a station: bots went to shake its hand.
+                if (root == null || root.Dead || root is VMAvatar) return;
                 var groupObjs = (root.MultitileGroup?.Objects != null && root.MultitileGroup.Objects.Count > 0)
                     ? root.MultitileGroup.Objects
                     : new List<VMEntity> { root };
@@ -453,7 +509,7 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 if (connectedAvatars.Contains(botId))
                 {
-                    _enRouteClaims.Remove(botId);
+                    ClearRoute(botId);
                 }
             }
 
@@ -498,6 +554,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 if (bandHandler.LobbyPlayers[3] != null) occupiedSlotKeywords.Add("creativity 1");
             }
 
+            List<uint> unroutable = null;
             foreach (var botId in _assignedBots)
             {
                 if (connectedAvatars.Contains(botId))
@@ -545,6 +602,7 @@ namespace FSO.Server.Servers.Lot.Domain
                             claimedKeys.Remove((existingClaim.CalleeId, existingClaim.Interaction, existingClaim.Param0));
                             claimedInteractionIds.Remove((existingClaim.Interaction, existingClaim.Param0));
                             _enRouteClaims.Remove(botId);
+                            _stalledRoutes[botId] = (existingClaim.Retries, simTick);
                             LOG.Info("CoopBotCoordinator: cancelled stalled table route for bot '{0}' (id={1}) after {2} stationary ticks (total={3}).",
                                 bot.Name, botId, simTick - existingClaim.LastMovedTick, simTick - existingClaim.DispatchTick);
                         }
@@ -556,7 +614,18 @@ namespace FSO.Server.Servers.Lot.Domain
                 {
                     claimedKeys.Remove((claim.CalleeId, claim.Interaction, claim.Param0));
                     claimedInteractionIds.Remove((claim.Interaction, claim.Param0));
-                    if (claim.Retries >= MAX_ROUTE_RETRIES && (simTick - claim.DispatchTick) < ROUTE_RETRY_WAIT_TICKS)
+                }
+
+                if (TryGetLastRouteAttempt(botId, out int attempts, out long lastAttemptTick))
+                {
+                    if (ShouldReplaceUnroutableBot(attempts, simTick - lastAttemptTick, _routeReplacements))
+                    {
+                        _routeReplacements++;
+                        unroutable ??= new List<uint>();
+                        unroutable.Add(botId);
+                        continue;
+                    }
+                    if (IsRouteCoolingDown(attempts, simTick - lastAttemptTick))
                         continue;
                 }
 
@@ -629,7 +698,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 if (chosenObj != null && chosenItem != null)
                 {
-                    int nextRetries = _enRouteClaims.TryGetValue(botId, out var prev) ? prev.Retries + 1 : 1;
+                    int nextRetries = NextRouteAttempt(botId);
                     var botPos = bot.Position;
                     _enRouteClaims[botId] = new StationClaim(
                         chosenObj.ObjectID,
@@ -654,6 +723,20 @@ namespace FSO.Server.Servers.Lot.Domain
                     });
                     LOG.Info("CoopBotCoordinator: dispatched bot '{0}' (id={1}) -> obj {2} '{3}' (id={4}, p0={5}, attempt={6}).",
                         bot.Name, botId, chosenObj.ObjectID, chosenItem.Name ?? "?", chosenItem.ID, chosenItem.Param0, nextRetries);
+                }
+            }
+
+            // Give the seat to somebody else when a bot has used up its attempts.
+            if (unroutable != null)
+            {
+                foreach (uint botId in unroutable)
+                {
+                    LOG.Info("CoopBotCoordinator: bot {0} cannot reach its station; replacing it ({1}/{2}).",
+                        botId, _routeReplacements, MAX_ROUTE_REPLACEMENTS);
+                    _assignedBots.Remove(botId);
+                    ClearRoute(botId);
+                    _unroutableUntilTick[botId] = simTick + ROUTE_RETRY_WAIT_TICKS;
+                    onBotReleased?.Invoke(botId);
                 }
             }
         }
@@ -1287,12 +1370,12 @@ namespace FSO.Server.Servers.Lot.Domain
                 {
                     if (botServer.Object != null && botServer.Object.MultitileGroup == partnerObj.MultitileGroup)
                     {
-                        _enRouteClaims.Remove(botId);
+                        ClearRoute(botId);
                         continue;
                     }
                     // Human switched group booth; disconnect bot from old booth.
                     try { lot.EODHost.ForceDisconnect(bot); } catch { }
-                    _enRouteClaims.Remove(botId);
+                    ClearRoute(botId);
                 }
 
                 if (IsQueuedOrActiveForAny(bot, partnerObjIds))
@@ -1327,14 +1410,15 @@ namespace FSO.Server.Servers.Lot.Domain
                                 });
                             }
                             _enRouteClaims.Remove(botId);
+                            _stalledRoutes[botId] = (existingClaim.Retries, simTick);
                         }
                     }
                     continue;
                 }
 
-                if (_enRouteClaims.TryGetValue(botId, out var prevClaim)
-                    && prevClaim.Retries >= MAX_ROUTE_RETRIES
-                    && (simTick - prevClaim.DispatchTick) < ROUTE_RETRY_WAIT_TICKS)
+                // The shift has a single partner bot, so it waits and tries again instead of being replaced.
+                if (TryGetLastRouteAttempt(botId, out int attempts, out long lastAttemptTick)
+                    && IsRouteCoolingDown(attempts, simTick - lastAttemptTick))
                 {
                     continue;
                 }
@@ -1374,7 +1458,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 if (chosenObj != null && chosenItem != null)
                 {
-                    int nextRetries = _enRouteClaims.TryGetValue(botId, out var prev) ? prev.Retries + 1 : 1;
+                    int nextRetries = NextRouteAttempt(botId);
                     var botPos = bot.Position;
                     _enRouteClaims[botId] = new StationClaim(
                         chosenObj.ObjectID,
@@ -1619,7 +1703,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _requiredBots = 0;
             _humanUid = 0;
             _assignedBots.Clear();
-            _enRouteClaims.Clear();
+            ClearAllRoutes();
             _paperChaseSolver.Reset();
             _lastPaperChaseRoundId = -1;
             _lastPaperChaseGuessSeq = -1;

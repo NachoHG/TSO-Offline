@@ -1916,6 +1916,9 @@ namespace FSO.Server.Servers.Lot.Domain
                     return true;
             }
 
+            if (isPlayerFreeWill && IsPaidExtraInteraction(normName))
+                return true;
+
             if (!isPlayerFreeWill && !isLotResident && isResidentialLot)
             {
                 for (int i = 0; i < VisitorResidentialBlockedTerms.Length; i++)
@@ -1927,6 +1930,19 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// True for interactions that show a price ("Order Pizza ($50)", "Buy Snack $5"). Cooking at home also shows one
+        /// ("Quick Meal: $10", "Regular: $10", "Group Meal: $40", "Grill Burgers ($80)") but it is how Sims eat, so it is not included.
+        /// </summary>
+        internal static bool IsPaidExtraInteraction(string normName)
+        {
+            int dollar = normName?.IndexOf('$') ?? -1;
+            if (dollar < 0 || dollar + 1 >= normName.Length || normName[dollar + 1] < '1' || normName[dollar + 1] > '9')
+                return false;
+
+            return !(normName.Contains(" meal") || normName.StartsWith("regular:") || normName.StartsWith("grill "));
         }
 
         internal static bool IsPassiveDecorInteraction(string normName)

@@ -216,7 +216,8 @@ namespace FSO.SoloOffline.Tests
 
             vm.TSOState.Name = "WILL TO SKILL";
             vm.TSOState.PropertyCategory = (byte)LotCategory.skills;
-            vm.TSOState.Flags |= VMTSOLotStateFlags.SoloOffline;
+            // Archived matches what LotContainer sets on archive lots. Without it the object limit disables ~530 objects of lot 503.
+            vm.TSOState.Flags |= VMTSOLotStateFlags.SoloOffline | VMTSOLotStateFlags.Archived;
             vm.TSOState.OwnerID = OWNER_ID;
             vm.TSOState.Roommates = new HashSet<uint> { OWNER_ID, ROOMMATE_ID };
             vm.TSOState.BuildRoommates = new HashSet<uint> { OWNER_ID, ROOMMATE_ID };
@@ -345,7 +346,8 @@ namespace FSO.SoloOffline.Tests
             Queue<Action> lotThreadActions,
             Action<IEnumerable<VMAvatar>, bool> saveAvatars = null,
             int maxCommunityNpcs = 4,
-            int maxResidentialNpcs = 2)
+            int maxResidentialNpcs = 2,
+            bool playerFreeWill = false)
         {
             var config = new LotServerConfiguration
             {
@@ -359,6 +361,7 @@ namespace FSO.SoloOffline.Tests
                         EnableLotOwnerNpcs = true,
                         EnableResidentLotMaintenance = true,
                         EnableCoopBots = true,
+                        EnablePlayerFreeWill = playerFreeWill,
                         MaxNpcsOnCommunityLot = maxCommunityNpcs,
                         MaxNpcsOnResidentialLot = maxResidentialNpcs,
                     }

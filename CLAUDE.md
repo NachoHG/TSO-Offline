@@ -125,7 +125,7 @@ dotnet test TSOClient/FSO.SoloOffline.Tests/FSO.SoloOffline.Tests.csproj -c Rele
     - Band (`0xBA378B65`) uses real Maxis TTAB names: slot `0` (Trumpet) = `"Play Charisma"`, slot `1` (Drums) = `"Play Body"`, slot `2` (Guitar) = `"Play Creativity 2"`, slot `3` (Keyboard) = `"Play Creativity 1"`.
   - Exposes `RequiresNormalSpeedLock` (`true` strictly while Band session is active) and `OnHumanChat(...)` for optional Maze direction steering.
 - `TSOClient/FSO.Server/Servers/Lot/Domain/LotContainer.cs` — Temporarily sets `AllowSpeedControl = false` and forces `SpeedMultiplier = 1` while `NpcManager.RequiresNormalSpeedLock` is `true` (keeping speed buttons visible in `UIUCP` and restoring speed control immediately upon leaving Band), and routes `VMChatEventType.Message` to `NpcManager.OnHumanChat(...)`.
-- `TSOClient/FSO.Server/Servers/Lot/Domain/LotNpcManager.cs` — Safely enables `LotNpcManager` on Nightclub `JobLot`s **only** (`{job:2:` / `VMEODNightclubControllerPlugin`) when `EnableCoopBots` is on: skips visitors/residents/maintenance/mirroring, proactively spawns 1 temporary `SoloOfflineNpc` partner with complementary `OnlineJobID` + matching `OnlineJobGrade` (`StatusFlags = 1` in `OnlineJobInfo`), uses `shardId >= 1` fallback, keeps the partner across rounds, and skips `_saveAvatars` on `_isJobLot` shutdown so SQLite job stats are never polluted.
+- `TSOClient/FSO.Server/Servers/Lot/Domain/LotNpcManager.cs` — Safely enables `LotNpcManager` on Nightclub `JobLot`s **only** (`{job:2:` / `VMEODNightclubControllerPlugin`) when `EnableCoopBots` is on: skips visitors/residents/maintenance/mirroring, proactively spawns 1 temporary `SoloOfflineNpc` partner with complementary `OnlineJobID` + matching `OnlineJobGrade` (`StatusFlags = 1` in `OnlineJobInfo`), uses `shardId >= 1` fallback, keeps the partner across rounds, and skips `_saveAvatars` on `_isJobLot` shutdown. `LotContainer.SaveAvatars` also skips `SoloOfflineNpc` avatars on `JobLot`s (autosave and leave saves), so SQLite job stats are never polluted.
 - `TSOClient/tso.client/UI/Panels/UISoloOfflineOptionsDialog.cs` — Updated `EnableCoopBots` tooltip to mention Maze 2P, Band, and Nightclub (layout/size unchanged).
 - `TSOClient/FSO.SoloOffline.Tests/CoopBotLogicTests.cs` & `HeadlessVmIntegrationTests.cs` — Total **144/144 passing** (`136` Unit + `8` Headless, including real `Maze`, `Band`, and `nightclub00_01.xml` Nightclub `JobLot` VM tests).
 
@@ -139,6 +139,14 @@ dotnet test TSOClient/FSO.SoloOffline.Tests/FSO.SoloOffline.Tests.csproj -c Rele
   - **Hot Tub / Sofas / Seating:** never shielded as critical hygiene (`IsHotTubObject` excluded from `DoesTargetHelpMotive(..., Hygiene)` and `addressingUrgentNeed`); exits on `Hunger`/`Bladder`/`Energy < -30` (`urgent_vital_need`), `Fun >= 85 && Comfort >= 85` after `300` ticks (`relax_motives_full`), or after `900` ticks if `Hygiene >= 80` / `Comfort >= 85` / `Fun >= 85` (`relax_overstayed`).
   - **General leisure/skill:** exits on urgent vital need (`< -30`), `Fun >= 85` after `300` ticks, or overstayed leisure/skill after `900` ticks with any vital need `< -10`.
 - `TSOClient/FSO.SoloOffline.Tests/` — Total **159/159 passing** (`148` Unit + `11` Headless).
+
+### SoloOffline Audit Fixes
+- `LotHost.cs` — `_DigestBackground` ends with `DrainBackgroundTasks()`, so saves queued just before a clean `Shutdown()` always run. It stops at `BgKilled`, and `AvatarJoin` is skipped once the lot is closing because it would wait on `LotActive` forever.
+- `LotContainer.cs` — Every call into `LotNpcManager` from the lot thread goes through `TryRunNpcManager(...)` / `TickNpcManager(...)`; `5` failures in a row disable NPCs until the lot closes instead of closing it unsaved.
+- `LotNpcManager.cs` — `OnHumanCountChanged(lot, count, joinedHumanId)` forgets departed NPCs and the Sim the player enters with. Player free will adopts an action as automatic only if callee, `InteractionNumber` and `Param0` all match the order it sent.
+- `CoopBotCoordinator.cs` — Route attempts survive a stall (`_stalledRoutes`). After `3` failed attempts a table bot is replaced (max `3` replacements per session, then `900`-tick waits); the Nightclub partner is never replaced, it only waits. Sims are never table stations (in Pizza Maker `client.Invoker` is the Sim itself).
+- `NpcAutonomyBrain.cs` — `IsPaidExtraInteraction(...)` keeps player free will away from priced interactions (`$`), except cooking at home (fridge meals and grill), which also show a price.
+- `FSO.SoloOffline.Tests/` — Added `LotHostShutdownTests.cs` and `AuditRegressionTests.cs`; `HeadlessVmFixture` now sets `VMTSOLotStateFlags.Archived` as production does (otherwise the object limit disables ~530 objects of lot 503). Total **186/186 passing** (`168` Unit + `18` Headless).
 
 ## 4. Critical Invariants & Solved Pitfalls (DO NOT BREAK)
 
@@ -162,6 +170,7 @@ dotnet test TSOClient/FSO.SoloOffline.Tests/FSO.SoloOffline.Tests.csproj -c Rele
    - Distinguish own lot vs visited lot strictly by `avatar_id` (`PersistID`), **never** by `user_id` (Archive stores avatars under shared `user_id = 1`) and **never** by `Permissions == Visitor` (`moderation_level > 0` grants `Admin` everywhere).
 5. **Clean `.fsov` Persistence & Special Modes:**
    - `LotContainer.Shutdown()` runs `NpcManager.DespawnAllForShutdown(Lot)` **before** `ReturnInvalidObjects()` and `SaveRing()`.
+   - The final `SaveRing()` is written by the background thread: `LotHostEntry` must drain its queue before that thread ends, and queued tasks must never wait on the lot thread.
    - `CleanLot()` clears persistent avatars, non-pet `PersistID == 0` avatars, `AvatarsByPersist`, and orphaned helper objects (`0x000007C4`, `0x3929AADC`).
    - `LotNpcManager` never spawns during `IsSpectatorMode`, resets on `OnLotReloaded()`, and NPCs are excluded from `TickFreeRoam()`.
 6. **`SoloOfflineClock` vs 20 s Residual Shutdown Window:**

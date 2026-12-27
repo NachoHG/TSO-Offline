@@ -106,6 +106,31 @@ namespace FSO.SoloOffline.Tests
             Assert.Equal(expected, actual);
         }
 
+        // Names taken from the real pie menus of the game objects.
+        [Theory]
+        [InlineData("Services/Order Pizza ($50)", true)]
+        [InlineData("Order Drink/SimCity Soda ($10)", true)]
+        [InlineData("Buy Snack $5", true)]
+        [InlineData("Have a Soda $5", true)]
+        [InlineData("Vibrate $20", true)]
+        [InlineData("Carve - $50", true)]
+        [InlineData("Play: $0", false)]
+        [InlineData("Make Lunch/Quick Meal: $10", false)]
+        [InlineData("Make Lunch/Regular: $10", false)]
+        [InlineData("Make Lunch/Single Meal: $10", false)]
+        [InlineData("Make Lunch/Group Meal: $40;1", false)]
+        [InlineData("Grill Burgers ($80)", false)]
+        [InlineData("Sit", false)]
+        public void PlayerFreeWill_NeverSpendsOnPaidExtras_ButStillCooks(string rawName, bool expectedDisallowed)
+        {
+            string norm = NpcAutonomyBrain.NormalizeInteractionName(rawName);
+            Assert.Equal(expectedDisallowed, NpcAutonomyBrain.IsDisallowedAutonomousInteraction(
+                norm, avatarEnergy: 50, isPlayerFreeWill: true, isResidentialLot: true));
+            // NPC neighbors keep their previous behavior.
+            Assert.False(NpcAutonomyBrain.IsDisallowedAutonomousInteraction(
+                norm, avatarEnergy: 50, isPlayerFreeWill: false, isResidentialLot: true));
+        }
+
         [Fact]
         public void NormalizeInteractionName_StripsCategoryAndIndex()
         {

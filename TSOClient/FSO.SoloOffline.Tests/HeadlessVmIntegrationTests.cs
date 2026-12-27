@@ -289,7 +289,7 @@ namespace FSO.SoloOffline.Tests
             return null;
         }
 
-        private static bool DispatchFirstValidStationJoin(VM vm, VMAvatar avatar, VMEntity tableBase, out string diag)
+        internal static bool DispatchFirstValidStationJoin(VM vm, VMAvatar avatar, VMEntity tableBase, out string diag)
         {
             var objs = tableBase.MultitileGroup?.Objects ?? new List<VMEntity> { tableBase };
             var allNames = new List<string>();
@@ -570,6 +570,11 @@ namespace FSO.SoloOffline.Tests
             for (int t = 0; t < 2400; t++)
             {
                 HeadlessVmFixture.DrainAndTick(pizzaVm, pNpcManager, pActions, ticks: 1);
+                // Bots must be sent to the table, never to a Sim that is sitting at it.
+                var claims = AuditRegressionTests.Get<System.Collections.IDictionary>(
+                    AuditRegressionTests.Get<CoopBotCoordinator>(pNpcManager, "_coopCoordinator"), "_enRouteClaims");
+                foreach (object claim in claims.Values)
+                    Assert.IsNotType<VMAvatar>(pizzaVm.GetObjectById(AuditRegressionTests.Get<short>(claim, "CalleeId")));
                 pizzaPlugin ??= pizzaVm.EODHost?.GetFirstHandler<VMEODPizzaMakerPlugin>();
                 if (pizzaPlugin != null && pizzaPlugin.CurrentState == VMEODPizzaState.Contribution)
                     break;
@@ -657,7 +662,7 @@ namespace FSO.SoloOffline.Tests
             vm.Context.Architecture.SignalAllDirty();
         }
 
-        private static void SeedTempNpcPool(TestSqliteDbHelper db)
+        internal static void SeedTempNpcPool(TestSqliteDbHelper db)
         {
             var seedCfg = new ArchiveConfiguration
             {
@@ -669,7 +674,7 @@ namespace FSO.SoloOffline.Tests
             Assert.NotNull(SoloNpcSeeder.EnsureSeededWithOutfitPools(db.DaFactory, dummyHeads, dummyBodies, dummyHeads, dummyBodies, 1, seedCfg));
         }
 
-        private void LoadEmptyLotVm(out VM vm, LotCategory category = LotCategory.money)
+        internal void LoadEmptyLotVm(out VM vm, LotCategory category = LotCategory.money)
         {
             _fixture.EnsureReady();
             string bpPath = Path.Combine(AppContext.BaseDirectory, "Content", "Blueprints", "empty_lot_fso.xml");
@@ -1210,16 +1215,26 @@ namespace FSO.SoloOffline.Tests
             human.SetMotiveData(VMMotive.Hygiene, -85);
 
             var actions = new Queue<Action>();
-            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 0, maxResidentialNpcs: 0);
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 0, maxResidentialNpcs: 0, playerFreeWill: true);
+            var manualAction = human.Thread.Queue.Last(q =>
+                q != null && q.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle && q.Priority > (short)FSO.SimAntics.Engine.VMQueuePriority.Idle);
 
             // Tick past the cancel-check threshold and dwelling time; manual action MUST NOT be cancelled.
             for (int t = 0; t < 240; t++)
                 HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
 
+            Assert.Contains(manualAction, human.Thread.Queue);
+            Assert.False(manualAction.NotifyIdle, "The manual order was asked to stop.");
+
             Assert.False(npcManager.TryInterruptStalePlayerFreeWillAction(vm, human));
             int manualCountAfter = human.Thread.Queue.Count(q =>
                 q != null && q.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle && q.Priority > (short)FSO.SimAntics.Engine.VMQueuePriority.Idle);
             Assert.True(manualCountAfter >= 1, "Manual player action must never be cancelled by PlayerFreeWill.");
+
+            // Control: in this very situation an automatic action IS cancelled, so the checks above are not vacuous.
+            typeof(LotNpcManager).GetField("_activeFreeWillActionUid", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .SetValue(npcManager, manualAction.UID);
+            Assert.True(npcManager.TryInterruptStalePlayerFreeWillAction(vm, human));
 
             npcManager.DespawnAllForShutdown(vm);
         }

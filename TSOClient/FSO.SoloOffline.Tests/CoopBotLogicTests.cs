@@ -438,6 +438,18 @@ namespace FSO.SoloOffline.Tests
             Assert.True(CoopBotCoordinator.ShouldSkipSlotCandidate(dedupByInteractionId: false, slotIdClaimed: false, slotOccupied: true));
         }
 
+        [Theory]
+        [InlineData(2, 500, 0, false, false)]  // attempts left: just try again
+        [InlineData(3, 10, 0, false, true)]    // last attempt has just failed: wait a moment
+        [InlineData(3, 150, 0, true, true)]    // still not there after 5 s: replace
+        [InlineData(3, 150, 3, false, true)]   // too many replacements: the station is the problem, wait 30 s
+        [InlineData(4, 900, 3, false, false)]  // ... and then try again
+        public void CoopBotCoordinator_RouteAttemptsLimit(int attempts, long ticksSince, int replacements, bool replace, bool coolingDown)
+        {
+            Assert.Equal(replace, CoopBotCoordinator.ShouldReplaceUnroutableBot(attempts, ticksSince, replacements));
+            Assert.Equal(coolingDown, CoopBotCoordinator.IsRouteCoolingDown(attempts, ticksSince));
+        }
+
         // --- Phase 3C-2: Band / Jam Session Helper ---
 
         [Theory]

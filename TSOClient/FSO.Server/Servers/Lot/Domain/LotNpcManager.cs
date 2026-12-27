@@ -185,6 +185,8 @@ namespace FSO.Server.Servers.Lot.Domain
         private long _lastPlayerFreeWillDecisionSimTick;
         private short _pendingFreeWillCalleeId;
         private short _pendingFreeWillLeaderId;
+        private int _pendingFreeWillInteraction;
+        private short _pendingFreeWillParam0;
         private long _pendingFreeWillUntilSimTick;
         private ushort _activeFreeWillActionUid;
         private long _activeFreeWillStartedSimTick;
@@ -430,6 +432,8 @@ namespace FSO.Server.Servers.Lot.Domain
                         {
                             _pendingFreeWillCalleeId = fwIcmd.CalleeID;
                             _pendingFreeWillLeaderId = ResolveLeaderId(lot.GetObjectById(fwIcmd.CalleeID));
+                            _pendingFreeWillInteraction = fwIcmd.Interaction;
+                            _pendingFreeWillParam0 = fwIcmd.Param0;
                             _pendingFreeWillUntilSimTick = _simTicksElapsed + PLAYER_FREE_WILL_PENDING_TICKS;
                             _activeFreeWillActionUid = 0;
                             _activeFreeWillStartedSimTick = 0;
@@ -866,7 +870,11 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 if (_pendingFreeWillUntilSimTick > 0)
                 {
+                    // The interaction must match too: if the VM rejected our order, this could be the player's own
+                    // order on the same object, which must never be adopted (and later cancelled) as automatic.
                     if (soleAction.Callee != null
+                        && (soleAction.InteractionNumber & int.MaxValue) == _pendingFreeWillInteraction
+                        && (soleAction.Args == null || soleAction.Args.Length == 0 || soleAction.Args[0] == _pendingFreeWillParam0)
                         && (soleAction.Callee.ObjectID == _pendingFreeWillCalleeId
                             || (_pendingFreeWillLeaderId != 0 && ResolveLeaderId(soleAction.Callee) == _pendingFreeWillLeaderId)))
                     {
@@ -1717,20 +1725,35 @@ namespace FSO.Server.Servers.Lot.Domain
                 {
                     uint pid = departed[i];
                     bool wasResident = _activeNpcs.TryGetValue(pid, out var depRec) && depRec.IsLotResident;
-                    _activeNpcs.Remove(pid);
-                    lock (_residentOutfitSnapshots) _residentOutfitSnapshots.Remove(pid);
+                    ForgetNpc(pid);
                     if (!wasResident)
                     {
                         _recentlyDepartedUntilTick[pid] = _simTicksElapsed + RECENTLY_DEPARTED_COOLDOWN_TICKS;
                     }
-                    _brain.ClearForNpc(pid);
                 }
             }
         }
 
-        public void OnHumanCountChanged(VM lot, int humanClientCount)
+        private void ForgetNpc(uint pid)
+        {
+            _activeNpcs.Remove(pid);
+            lock (_residentOutfitSnapshots) _residentOutfitSnapshots.Remove(pid);
+            _brain.ClearForNpc(pid);
+        }
+
+        /// <param name="joinedHumanId">Avatar the player has just entered the lot with, or 0 when somebody left.</param>
+        public void OnHumanCountChanged(VM lot, int humanClientCount, uint joinedHumanId = 0)
         {
             if (lot == null) return;
+
+            // Tick() does not reconcile departures while the lot is empty, so an NPC that already went home can still
+            // be on record. The player may be coming back as that same Sim, which must not be treated as an NPC.
+            foreach (var kvp in _activeNpcs.ToList())
+            {
+                if (kvp.Key == joinedHumanId || (kvp.Value.LeaveRequested && lot.GetAvatarByPersist(kvp.Key) == null))
+                    ForgetNpc(kvp.Key);
+            }
+
             if (humanClientCount != 1)
             {
                 RequestAllLeave(lot);
