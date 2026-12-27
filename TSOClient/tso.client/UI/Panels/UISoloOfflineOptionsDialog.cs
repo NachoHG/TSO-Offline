@@ -12,6 +12,16 @@ namespace FSO.Client.UI.Panels
     /// </summary>
     public class UISoloOfflineOptionsDialog : UIDialog
     {
+        private const int DIALOG_WIDTH = 470;
+        private const int CHECKBOX_START_Y = 70;
+        private const int CHECKBOX_STEP_Y = 28;
+        private const int CYCLE_GAP_AFTER_CHECKS = 10;
+        private const int CYCLE_STEP_Y = 34;
+        private const int NOTE_GAP_AFTER_CYCLES = 8;
+        private const int NOTE_HEIGHT = 34;
+        private const int BOTTOM_MARGIN_NO_NOTE = 72;
+        private const int BOTTOM_MARGIN_WITH_NOTE = 68;
+
         private readonly UIButton FreeWillCheck;
         private readonly UIButton NpcNeighborsCheck;
         private readonly UIButton NpcSocialInitCheck;
@@ -21,12 +31,14 @@ namespace FSO.Client.UI.Panels
         private readonly UIButton CoopBotsCheck;
         private readonly UIButton UnifiedClockCheck;
         private readonly UIButton RemoveSoloSkillPenaltyCheck;
+        private readonly UIButton NpcDensityButton;
         private readonly UIButton FriendshipSpeedButton;
         private readonly UIButton SkillSpeedButton;
         private readonly UILabel NpcSocialInitLabel;
         private readonly UILabel LotOwnerNpcsLabel;
         private readonly UILabel ResidentMaintenanceLabel;
         private readonly UILabel CoopBotsLabel;
+        private readonly UILabel NpcDensityLabel;
 
         public UISoloOfflineOptionsDialog() : base(UIDialogStyle.OK, true)
         {
@@ -34,7 +46,6 @@ namespace FSO.Client.UI.Panels
             string eventsNote = BuildEventsNote(events);
             bool hasEventsNote = !string.IsNullOrEmpty(eventsNote);
 
-            SetSize(470, hasEventsNote ? 532 : 488);
             Caption = "Opciones de Solo Offline";
 
             var subtitle = new UILabel
@@ -47,96 +58,125 @@ namespace FSO.Client.UI.Panels
             Add(subtitle);
 
             var checkboxTex = GetTexture(0x0000083600000001);
+            int y = CHECKBOX_START_Y;
 
             (FreeWillCheck, _) = AddToggleRow(
                 checkboxTex,
-                72,
+                y,
                 "Libre albedrío de mi Sim",
                 "Tu Sim elegirá acciones automáticamente tras ~19 s inactivo (sin interrumpir órdenes manuales).",
                 () => ApplyToggle(c => c.EnablePlayerFreeWill = !c.EnablePlayerFreeWill));
+            y += CHECKBOX_STEP_Y;
 
             (NpcNeighborsCheck, _) = AddToggleRow(
                 checkboxTex,
-                102,
+                y,
                 "Vecinos NPC autónomos",
                 "Activa visitas de vecinos NPC. Si se desactiva dentro de un solar, los presentes se despiden y salen.",
                 () => ApplyToggle(c => c.EnableNpcNeighbors = !c.EnableNpcNeighbors));
+            y += CHECKBOX_STEP_Y;
 
             (NpcSocialInitCheck, NpcSocialInitLabel) = AddToggleRow(
                 checkboxTex,
-                132,
+                y,
                 "Iniciativa social de NPCs",
                 "Permite que los vecinos NPC inicien saludos y charlas amistosas por su cuenta.",
                 () => ApplyToggle(c => c.NpcAllowSocialInit = !c.NpcAllowSocialInit));
+            y += CHECKBOX_STEP_Y;
 
             (AutoPauseCheck, _) = AddToggleRow(
                 checkboxTex,
-                162,
+                y,
                 "Auto-pausa en Comprar/Construir",
                 "Pausa el tiempo automáticamente al abrir Comprar/Construir y lo reanuda al volver a Vivir.",
                 () => ApplyToggle(c => c.AutoPauseInBuyBuild = !c.AutoPauseInBuyBuild));
+            y += CHECKBOX_STEP_Y;
 
             (LotOwnerNpcsCheck, LotOwnerNpcsLabel) = AddToggleRow(
                 checkboxTex,
-                192,
+                y,
                 "Residentes reales en casas ajenas",
                 "Al visitar solares de otros propietarios, hace aparecer al dueño y compañeros de piso reales como residentes NPC.",
                 () => ApplyToggle(c => c.EnableLotOwnerNpcs = !c.EnableLotOwnerNpcs));
+            y += CHECKBOX_STEP_Y;
 
             (ResidentMaintenanceCheck, ResidentMaintenanceLabel) = AddToggleRow(
                 checkboxTex,
-                222,
+                y,
                 "Mantenimiento automático de residentes",
                 "Permite que dueños/roommates NPC llamen al técnico, asistenta o jardinero (o reparen/limpien/rieguen directamente si no hay teléfono).",
                 () => ApplyToggle(c => c.EnableResidentLotMaintenance = !c.EnableResidentLotMaintenance));
+            y += CHECKBOX_STEP_Y;
 
             (CoopBotsCheck, CoopBotsLabel) = AddToggleRow(
                 checkboxTex,
-                252,
+                y,
                 "Bots cooperativos (habilidad y mesas)",
                 "Acompaña en estaciones de habilidad/dinero y completa Code Cracker, Pizzería, Laberinto 2P, Banda y Club Nocturno.",
                 () => ApplyToggle(c => c.EnableCoopBots = !c.EnableCoopBots));
+            y += CHECKBOX_STEP_Y;
 
             (UnifiedClockCheck, _) = AddToggleRow(
                 checkboxTex,
-                282,
+                y,
                 "Reloj offline unificado",
                 "Sincroniza la hora entre solares, mapa de la ciudad y reinicios del juego. Se pausa en el mapa y al cerrar.",
                 () => ApplyToggle(c => c.EnableUnifiedOfflineClock = !c.EnableUnifiedOfflineClock));
+            y += CHECKBOX_STEP_Y;
 
             (RemoveSoloSkillPenaltyCheck, _) = AddToggleRow(
                 checkboxTex,
-                312,
+                y,
                 "Quitar penalización de habilidad en solitario",
                 "Aplica el bono de compañeros al subir habilidades en solitario (sin alterar los pagos de dinero ni events.json).",
                 () => ApplyToggle(c => c.RemoveSoloSkillPenalty = !c.RemoveSoloSkillPenalty));
+            y += CHECKBOX_STEP_Y + CYCLE_GAP_AFTER_CHECKS;
 
-            FriendshipSpeedButton = AddCycleRow(
-                350,
+            (NpcDensityButton, NpcDensityLabel) = AddCycleRow(
+                y,
+                "Densidad de vecinos NPC",
+                "Controla cuántos vecinos NPC pueden visitar el solar según su categoría (Normal: clásico, Animado: recomendado, Lleno: hasta 14 NPCs).",
+                () => ApplyToggle(c => c.NpcDensity = (NpcDensity)(((int)SoloOfflineConfig.ClampNpcDensity(c.NpcDensity) + 1) % 3)),
+                buttonWidth: 96);
+            y += CYCLE_STEP_Y;
+
+            (FriendshipSpeedButton, _) = AddCycleRow(
+                y,
                 "Velocidad de amistades",
                 "Multiplica solo las ganancias positivas de STR/LTR entre avatares (1x original TSO, 2x estilo Sims 1, 3x rápido).",
                 () => ApplyToggle(c => c.FriendshipGainMultiplier = (c.FriendshipGainMultiplier % 3) + 1));
+            y += CYCLE_STEP_Y;
 
-            SkillSpeedButton = AddCycleRow(
-                386,
+            (SkillSpeedButton, _) = AddCycleRow(
+                y,
                 "Velocidad de habilidades",
                 "Acelera el ritmo de aprendizaje vía DynamicTuning sin alterar los pagos de dinero (1x original, 2x estilo Sims 1, 3x rápido)."
                     + (hasEventsNote ? " Se combina con la base de events.json." : ""),
                 () => ApplyToggle(c => c.SkillGainMultiplier = (c.SkillGainMultiplier % 3) + 1));
+            y += CYCLE_STEP_Y;
 
+            int totalHeight;
             if (hasEventsNote)
             {
+                int noteY = y + NOTE_GAP_AFTER_CYCLES;
                 var noteLabel = new UILabel
                 {
                     Caption = eventsNote,
-                    Position = new Vector2(26, 426),
-                    Size = new Vector2(418, 34),
+                    Position = new Vector2(26, noteY),
+                    Size = new Vector2(418, NOTE_HEIGHT),
                     Wrapped = true,
                 };
                 noteLabel.CaptionStyle = noteLabel.CaptionStyle.Clone();
                 noteLabel.CaptionStyle.Size = 9;
                 Add(noteLabel);
+                totalHeight = noteY + NOTE_HEIGHT + BOTTOM_MARGIN_WITH_NOTE;
             }
+            else
+            {
+                totalHeight = y + BOTTOM_MARGIN_NO_NOTE;
+            }
+
+            SetSize(DIALOG_WIDTH, totalHeight);
 
             OKButton.OnButtonClick += (btn) =>
             {
@@ -187,11 +227,12 @@ namespace FSO.Client.UI.Panels
             return (check, label);
         }
 
-        private UIButton AddCycleRow(
+        private (UIButton button, UILabel label) AddCycleRow(
             int rowY,
             string caption,
             string tooltip,
-            Action onCycle)
+            Action onCycle,
+            int buttonWidth = 68)
         {
             var label = new UILabel
             {
@@ -203,14 +244,14 @@ namespace FSO.Client.UI.Panels
 
             var button = new UIButton()
             {
-                Position = new Vector2(370, rowY - 2),
-                Width = 68,
+                Position = new Vector2(438 - buttonWidth, rowY - 2),
+                Width = buttonWidth,
                 Tooltip = tooltip,
             };
             button.OnButtonClick += (btn) => onCycle();
             Add(button);
 
-            return button;
+            return (button, label);
         }
 
         private static SoloOfflineConfig GetActiveSoloConfig()
@@ -254,6 +295,12 @@ namespace FSO.Client.UI.Panels
             CoopBotsCheck.Selected = cfg.EnableCoopBots;
             UnifiedClockCheck.Selected = cfg.EnableUnifiedOfflineClock;
             RemoveSoloSkillPenaltyCheck.Selected = cfg.RemoveSoloSkillPenalty;
+            NpcDensityButton.Caption = SoloOfflineConfig.ClampNpcDensity(cfg.NpcDensity) switch
+            {
+                NpcDensity.Normal => "Normal",
+                NpcDensity.Lleno => "Lleno",
+                _ => "Animado",
+            };
             FriendshipSpeedButton.Caption = $"{SoloOfflineConfig.ClampPacingMultiplier(cfg.FriendshipGainMultiplier)}x";
             SkillSpeedButton.Caption = $"{SoloOfflineConfig.ClampPacingMultiplier(cfg.SkillGainMultiplier)}x";
 
@@ -267,6 +314,8 @@ namespace FSO.Client.UI.Panels
             ResidentMaintenanceLabel.Opacity = maintOpacity;
             CoopBotsCheck.Opacity = subNpcOpacity;
             CoopBotsLabel.Opacity = subNpcOpacity;
+            NpcDensityButton.Opacity = subNpcOpacity;
+            NpcDensityLabel.Opacity = subNpcOpacity;
             Invalidate();
         }
     }

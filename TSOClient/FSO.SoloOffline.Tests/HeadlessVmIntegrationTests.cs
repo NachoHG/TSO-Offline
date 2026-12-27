@@ -1238,5 +1238,180 @@ namespace FSO.SoloOffline.Tests
 
             npcManager.DespawnAllForShutdown(vm);
         }
+
+        [Fact]
+        public void Headless_Catalog28Outfits_AllExistAcrossAllThreeSkinTones()
+        {
+            _fixture.EnsureReady();
+            var content = FSO.Content.Content.Get();
+            Assert.NotNull(content);
+            Assert.Equal(28, SoloNpcSeeder.Presets.Count);
+
+            var skinTypes = new[]
+            {
+                FSO.Vitaboy.AppearanceType.Light,
+                FSO.Vitaboy.AppearanceType.Medium,
+                FSO.Vitaboy.AppearanceType.Dark,
+            };
+
+            void AssertOutfitValid(ulong outfitId, string label)
+            {
+                var outfit = content.AvatarOutfits.Get(outfitId);
+                Assert.True(outfit != null, $"Missing outfit 0x{outfitId:X} ({label}).");
+                foreach (var skin in skinTypes)
+                {
+                    var appId = outfit.GetAppearance(skin);
+                    var app = appId != null ? content.AvatarAppearances.Get(appId) : null;
+                    Assert.True(app != null, $"Missing {skin} appearance for outfit 0x{outfitId:X} ({label}).");
+                }
+            }
+
+            foreach (var preset in SoloNpcSeeder.Presets.Skip(8))
+            {
+                Assert.NotEqual(0UL, preset.FixedHead);
+                Assert.NotEqual(0UL, preset.FixedBody);
+                AssertOutfitValid(preset.FixedHead, $"{preset.Name} head");
+                AssertOutfitValid(preset.FixedBody, $"{preset.Name} body");
+            }
+
+            foreach (var id in SoloNpcSeeder.FemaleSleepwearPool) AssertOutfitValid(id, "FemaleSleepwear");
+            foreach (var id in SoloNpcSeeder.MaleSleepwearPool) AssertOutfitValid(id, "MaleSleepwear");
+            foreach (var id in SoloNpcSeeder.FemaleSwimwearPool) AssertOutfitValid(id, "FemaleSwimwear");
+            foreach (var id in SoloNpcSeeder.MaleSwimwearPool) AssertOutfitValid(id, "MaleSwimwear");
+
+            using var db = new TestSqliteDbHelper("fso_headless_seed28_");
+            var seedCfg = new ArchiveConfiguration
+            {
+                Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
+                SoloOffline = new SoloOfflineConfig
+                {
+                    Enabled = true,
+                    EnableNpcNeighbors = true,
+                    NpcCatalogSize = 28,
+                }
+            };
+            uint? sysUserId = SoloNpcSeeder.EnsureSeeded(db.DaFactory, content, 1, seedCfg);
+            Assert.NotNull(sysUserId);
+            using var da = db.DaFactory.Get();
+            Assert.Equal(28, da.Avatars.GetByUserId(sysUserId.Value).Count);
+        }
+
+        [Fact]
+        public void Headless_HighDensityLleno_StaggeredSpawn_NaturalRotation_GradualDrop_AndCleanShutdown()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            db.Execute("UPDATE fso_lots SET category = 'entertainment' WHERE lot_id = @lotId;", ("@lotId", HeadlessVmFixture.LOT_ID));
+            lotPersist.category = LotCategory.entertainment;
+
+            var seedCfg = new ArchiveConfiguration
+            {
+                Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
+                SoloOffline = new SoloOfflineConfig
+                {
+                    Enabled = true,
+                    EnableNpcNeighbors = true,
+                    NpcCatalogSize = 28,
+                    NpcDensity = NpcDensity.Lleno,
+                }
+            };
+            Assert.NotNull(SoloNpcSeeder.EnsureSeeded(db.DaFactory, FSO.Content.Content.Get(), 1, seedCfg));
+
+            _fixture.LoadFreshTempLotVm(out var vm, out _);
+            vm.TSOState.PropertyCategory = (byte)LotCategory.entertainment;
+            vm.SpeedMultiplier = VMNetSetSpeedCmd.ULTRA_SPEED;
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+
+            var soloCfg = new SoloOfflineConfig
+            {
+                Enabled = true,
+                EnableNpcNeighbors = true,
+                EnableLotOwnerNpcs = true,
+                EnableResidentLotMaintenance = false,
+                EnableCoopBots = false,
+                EnablePlayerFreeWill = false,
+                NpcDensity = NpcDensity.Lleno,
+                MaxNpcsOnCommunityLot = 4,
+                MaxNpcsOnResidentialLot = 2,
+            };
+
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, soloConfigOverride: soloCfg);
+            npcManager.MinRealSecondsBetweenSpawns = 0.0;
+            npcManager.BrainEvalMinRealMs = 0.0;
+
+            var knownNpcIds = new HashSet<uint>();
+            int peakNpcs = 0;
+            var lastActionUidByNpc = new Dictionary<uint, ushort>();
+            int actionChanges = 0;
+
+            for (int t = 0; t < 9000; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+
+                var currentNpcs = vm.Context.ObjectQueries.AvatarsByPersist.Values
+                    .Where(a => a.TSOState is VMTSOAvatarState s && s.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc))
+                    .ToList();
+
+                Assert.InRange(currentNpcs.Count, 0, NpcPopulationPolicy.MAX_NPCS_CAP);
+                if (currentNpcs.Count > peakNpcs)
+                    peakNpcs = currentNpcs.Count;
+
+                int joinedThisTick = 0;
+                for (int i = 0; i < currentNpcs.Count; i++)
+                {
+                    var npc = currentNpcs[i];
+                    if (knownNpcIds.Add(npc.PersistID))
+                        joinedThisTick++;
+
+                    var active = npc.Thread?.ActiveAction;
+                    if (active != null && active.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle)
+                    {
+                        if (lastActionUidByNpc.TryGetValue(npc.PersistID, out ushort prevUid) && prevUid != active.UID)
+                            actionChanges++;
+                        lastActionUidByNpc[npc.PersistID] = active.UID;
+                    }
+                }
+                Assert.True(joinedThisTick <= 1, $"Expected staggered spawns (<=1 per tick), but {joinedThisTick} joined at tick {t}.");
+
+                if (peakNpcs >= 14 && actionChanges >= 4 && t >= 4500)
+                    break;
+            }
+
+            Assert.True(peakNpcs >= 10, $"Expected high density Lleno to reach >= 10 NPCs, reached {peakNpcs}.");
+            Assert.True(vm.GetAvatarByPersist(HeadlessVmFixture.OWNER_ID) != null);
+            Assert.True(vm.GetAvatarByPersist(HeadlessVmFixture.ROOMMATE_ID) != null);
+
+            // Live drop to Normal: visitors trim gradually, real residents MUST stay.
+            int countBeforeDrop = vm.Context.ObjectQueries.AvatarsByPersist.Values
+                .Count(a => a.TSOState is VMTSOAvatarState s && s.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+            soloCfg.NpcDensity = NpcDensity.Normal;
+
+            int leftInFirstTick = 0;
+            HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+            int afterOneTick = vm.Context.ObjectQueries.AvatarsByPersist.Values
+                .Count(a => a.TSOState is VMTSOAvatarState s && s.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+            leftInFirstTick = countBeforeDrop - afterOneTick;
+            Assert.True(leftInFirstTick <= 1, $"Expected gradual drop (<=1 leaving per cycle), but {leftInFirstTick} left immediately.");
+
+            HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1800);
+            Assert.NotNull(vm.GetAvatarByPersist(HeadlessVmFixture.OWNER_ID));
+            Assert.NotNull(vm.GetAvatarByPersist(HeadlessVmFixture.ROOMMATE_ID));
+
+            // Multi-human invariant (Phase 4 preserves dismiss-all when a second human joins).
+            npcManager.OnHumanCountChanged(vm, 2);
+            npcManager.DespawnAllForShutdown(vm);
+
+            Assert.DoesNotContain(vm.Context.ObjectQueries.AvatarsByPersist.Values, a =>
+                a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+
+            string savedFsov = Path.Combine(_fixture.TempDir, "after_lleno_shutdown.fsov");
+            var savedMarshal = vm.Save();
+            using (var fs = File.Create(savedFsov))
+            using (var bw = new BinaryWriter(fs))
+            {
+                savedMarshal.SerializeInto(bw);
+            }
+            Assert.True(new FileInfo(savedFsov).Length > 0);
+        }
     }
 }

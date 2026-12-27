@@ -1,3 +1,4 @@
+using FSO.Common;
 using FSO.Common.Enum;
 using FSO.Files.Formats.IFF.Chunks;
 using FSO.LotView.Model;
@@ -174,9 +175,23 @@ namespace FSO.Server.Servers.Lot.Domain
         private readonly Random _rng = new();
         private readonly Random _bgRng = new();
 
+        private const long USABLE_OBJECT_COUNT_REFRESH_TICKS = 1800;
+        private const long WAVE_CHANGE_MIN_TICKS = 150 * 45; // 45 TSO sim min
+        private const long WAVE_CHANGE_MAX_TICKS = 150 * 90; // 90 TSO sim min
+
+        internal double MinRealSecondsBetweenSpawns { get; set; } = NpcPopulationPolicy.MIN_REAL_SECONDS_BETWEEN_SPAWNS;
+        internal double BrainEvalMinRealMs { get; set; } = BRAIN_EVAL_MIN_REAL_MS;
+
         private long _simTicksElapsed;
         private long _nextResidentSpawnSimTick = RESIDENT_FIRST_SPAWN_DELAY_TICKS;
         private long _nextSpawnSimTick = FIRST_SPAWN_DELAY_TICKS;
+        private long _lastSpawnRealTs;
+        private long _lastStaggeredLeaveSimTick = -NpcPopulationPolicy.STAGGERED_LEAVE_MIN_INTERVAL_TICKS;
+        private int _cachedUsableObjectCount = -1;
+        private long _lastUsableObjectCountSimTick;
+        private int _waveOffset;
+        private long _nextWaveChangeSimTick = WAVE_CHANGE_MIN_TICKS;
+        private NpcDensity _lastObservedDensity;
         private long _lastReactiveSimTick;
         private long _lastBrainEvalTimestamp;
         private uint _humanAvatarId;
@@ -239,6 +254,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _wasNpcNeighborsEnabled = IsNpcNeighborsMasterEnabled();
             _wasLotOwnerNpcsEnabled = IsLotOwnerNpcsEnabled();
             _wasCoopBotsEnabled = IsCoopBotsEnabled();
+            _lastObservedDensity = SoloOfflineConfig.ClampNpcDensity(_config.Archive?.SoloOffline?.NpcDensity ?? NpcDensity.Animado);
         }
 
         public bool IsNpc(uint persistId)
@@ -316,7 +332,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private bool IsResidentialLot()
         {
-            return _lotPersist.category == LotCategory.residence || _lotPersist.category == LotCategory.none;
+            return NpcPopulationPolicy.IsResidentialCategory(_lotPersist.category);
         }
 
         internal static bool IsResidentialQuietHours(int hour)
@@ -329,20 +345,76 @@ namespace FSO.Server.Servers.Lot.Domain
             return hour >= 23 || hour < 7;
         }
 
-        private int GetMaxNpcs()
+        private NpcDensity GetCurrentDensity()
         {
-            var soloCfg = _config.Archive?.SoloOffline;
-            if (IsResidentialLot())
-                return Math.Clamp(soloCfg?.MaxNpcsOnResidentialLot ?? 2, 0, 8);
-            return Math.Clamp(soloCfg?.MaxNpcsOnCommunityLot ?? 4, 0, 8);
+            return SoloOfflineConfig.ClampNpcDensity(_config.Archive?.SoloOffline?.NpcDensity ?? NpcDensity.Animado);
         }
 
-        private int GetEffectiveMaxNpcs(int currentHour)
+        private int GetUsableObjectCount(VM lot)
         {
-            int maxNpcs = GetMaxNpcs();
-            if (!IsResidentialLot() && currentHour >= 2 && currentHour < 6)
-                return Math.Min(maxNpcs, 2);
-            return maxNpcs;
+            if (lot?.Entities == null)
+                return -1;
+
+            if (_cachedUsableObjectCount >= 0 && (_simTicksElapsed - _lastUsableObjectCountSimTick) < USABLE_OBJECT_COUNT_REFRESH_TICKS)
+                return _cachedUsableObjectCount;
+
+            int count = 0;
+            var seenLeaders = new HashSet<short>();
+            foreach (var ent in lot.Entities)
+            {
+                if (ent is not VMGameObject go || go.Dead || go.Disabled > 0 || go.Position == LotTilePos.OUT_OF_WORLD)
+                    continue;
+                var leader = go.MultitileGroup?.GetInteractionGroupLeader(go) ?? go;
+                if (leader == null || leader.Dead || !seenLeaders.Add(leader.ObjectID))
+                    continue;
+                var def = leader.MasterDefinition ?? leader.Object?.OBJ;
+                if (def == null) continue;
+                bool hasRatings = def.RatingComfort > 0 || def.RatingFun > 0 || def.RatingHunger > 0
+                    || def.RatingBladder > 0 || def.RatingHygiene > 0 || def.RatingEnergy > 0
+                    || def.RatingSkillFlags != 0;
+                if (hasRatings || (def.FunctionFlags & (1 | 8 | 16 | 32)) != 0)
+                    count++;
+            }
+
+            _cachedUsableObjectCount = count;
+            _lastUsableObjectCountSimTick = _simTicksElapsed;
+            return count;
+        }
+
+        private int GetEffectiveMaxNpcs(VM lot, int humanCount, int currentHour)
+        {
+            var soloCfg = _config.Archive?.SoloOffline;
+            var density = GetCurrentDensity();
+            int usableObjects = GetUsableObjectCount(lot);
+            return NpcPopulationPolicy.ComputeEffectiveNpcSlots(
+                _lotPersist.category,
+                density,
+                humanCount,
+                currentHour,
+                usableObjectCount: usableObjects,
+                waveOffset: IsResidentialLot() ? 0 : _waveOffset,
+                configuredResidentialCap: soloCfg?.MaxNpcsOnResidentialLot,
+                configuredCommunityCap: soloCfg?.MaxNpcsOnCommunityLot);
+        }
+
+        private int GetMaxResidentSlots(VM lot, int humanCount, int currentHour)
+        {
+            int effectiveMax = GetEffectiveMaxNpcs(lot, humanCount, currentHour);
+            return NpcPopulationPolicy.GetMaxResidentSlots(effectiveMax, GetCurrentDensity());
+        }
+
+        private List<VMAvatar> CollectActiveHumans(VM lot)
+        {
+            var list = new List<VMAvatar>();
+            if (lot?.Context?.ObjectQueries?.Avatars == null)
+                return list;
+
+            foreach (var ent in lot.Context.ObjectQueries.Avatars)
+            {
+                if (ent is VMAvatar ava && ava.PersistID != 0 && !IsNpc(ava.PersistID) && !ava.Dead && ava.KillTimeout == -1)
+                    list.Add(ava);
+            }
+            return list;
         }
 
         private static short ResolveLeaderId(VMEntity entity)
@@ -506,6 +578,34 @@ namespace FSO.Server.Servers.Lot.Domain
             bool residentialQuietHours = isResidential && IsResidentialQuietHours(currentHour);
             bool residentialLateNight = isResidential && IsResidentialLateNight(currentHour);
 
+            var activeHumans = CollectActiveHumans(lot);
+            int effectiveHumanCount = Math.Max(humanClientCount, activeHumans.Count);
+            NpcDensity currentDensity = GetCurrentDensity();
+
+            if (!isResidential && currentDensity != NpcDensity.Normal && _simTicksElapsed >= _nextWaveChangeSimTick)
+            {
+                _waveOffset = _rng.Next(-1, 2);
+                _nextWaveChangeSimTick = _simTicksElapsed + _rng.Next((int)WAVE_CHANGE_MIN_TICKS, (int)WAVE_CHANGE_MAX_TICKS + 1);
+            }
+            else if (isResidential || currentDensity == NpcDensity.Normal)
+            {
+                _waveOffset = 0;
+            }
+
+            if (currentDensity != _lastObservedDensity)
+            {
+                if (currentDensity > _lastObservedDensity)
+                {
+                    _residentPoolExhausted = false;
+                    _nextSpawnSimTick = Math.Min(_nextSpawnSimTick, _simTicksElapsed + NpcPopulationPolicy.STAGGER_FIRST_HALF_MIN_TICKS);
+                }
+                LOG.Info("SoloOffline: NpcDensity changed {0} -> {1} on lot {2}.", _lastObservedDensity, currentDensity, _context.DbId);
+                _lastObservedDensity = currentDensity;
+            }
+
+            int effectiveMaxNpcs = GetEffectiveMaxNpcs(lot, effectiveHumanCount, currentHour);
+            int maxResidentSlots = NpcPopulationPolicy.GetMaxResidentSlots(effectiveMaxNpcs, currentDensity);
+
             // Reconcile active records against live VM avatars.
             if (_activeNpcs.Count > 0)
             {
@@ -543,8 +643,16 @@ namespace FSO.Server.Servers.Lot.Domain
                             bool visitExpired = _simTicksElapsed >= rec.PlannedLeaveSimTick;
                             bool exhausted = ava.GetMotiveData(VMMotive.Energy) < -60;
                             bool lowHygieneResidential = isResidential && ava.GetMotiveData(VMMotive.Hygiene) < -65;
+                            bool urgentDeparture = rec.LateNightCurfew || exhausted || lowHygieneResidential;
                             if (visitExpired || exhausted || lowHygieneResidential)
                             {
+                                // Stagger voluntary visit-complete departures (at most 1 every 600 ticks).
+                                if (!urgentDeparture
+                                    && (_simTicksElapsed - _lastStaggeredLeaveSimTick) < NpcPopulationPolicy.STAGGERED_LEAVE_MIN_INTERVAL_TICKS)
+                                {
+                                    continue;
+                                }
+
                                 // Give visitors one chance to sell/clear their own finished station work before departing.
                                 if (coopBotsEnabled
                                     && visitExpired
@@ -562,6 +670,7 @@ namespace FSO.Server.Servers.Lot.Domain
                                 }
 
                                 rec.LeaveRequested = true;
+                                _lastStaggeredLeaveSimTick = _simTicksElapsed;
                                 _recentlyDepartedUntilTick[kvp.Key] = _simTicksElapsed + RECENTLY_DEPARTED_COOLDOWN_TICKS;
                                 lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = kvp.Key });
                                 string reason = visitExpired
@@ -586,6 +695,28 @@ namespace FSO.Server.Servers.Lot.Domain
                         }
                     }
                 }
+
+                // Gradual excess trimming when density is lowered (visitors only; NEVER evict real lot residents or active coop bots).
+                int activeRegularCount = _activeNpcs.Values.Count(r => !r.LeaveRequested && !r.IsTemporaryCoopBot);
+                if (activeRegularCount > effectiveMaxNpcs
+                    && (_simTicksElapsed - _lastStaggeredLeaveSimTick) >= NpcPopulationPolicy.STAGGERED_LEAVE_MIN_INTERVAL_TICKS)
+                {
+                    var surplusVisitor = _activeNpcs.Values
+                        .Where(r => !r.IsLotResident && !r.IsTemporaryCoopBot && !r.LeaveRequested && !_coopCoordinator.IsCoopBot(r.AvatarId))
+                        .OrderBy(r => r.PlannedLeaveSimTick)
+                        .FirstOrDefault();
+                    if (surplusVisitor != null)
+                    {
+                        surplusVisitor.LeaveRequested = true;
+                        _lastStaggeredLeaveSimTick = _simTicksElapsed;
+                        _recentlyDepartedUntilTick[surplusVisitor.AvatarId] = _simTicksElapsed + RECENTLY_DEPARTED_COOLDOWN_TICKS;
+                        var visAva = lot.GetAvatarByPersist(surplusVisitor.AvatarId);
+                        if (visAva != null && !visAva.Dead && visAva.KillTimeout == -1)
+                            lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = surplusVisitor.AvatarId });
+                        LOG.Info("NPC visitor {0} leaving lot {1} gradually (density cap {2}, active {3}).",
+                            surplusVisitor.AvatarId, _context.DbId, effectiveMaxNpcs, activeRegularCount);
+                    }
+                }
             }
 
             // Purge expired recently-departed cooldowns.
@@ -598,23 +729,31 @@ namespace FSO.Server.Servers.Lot.Domain
             // Priority 1: Real lot residents (owner & roommates) when visiting someone else's lot.
             int pendingCount;
             lock (_pendingSpawns) pendingCount = _pendingSpawns.Count;
+            bool spawnTriggeredThisTick = false;
 
             if (lotOwnerNpcsEnabled && !_residentPoolExhausted && !_residentSpawnInFlight && _humanAvatarId != 0)
             {
                 int activeResidentCount = _activeNpcs.Values.Count(r => r.IsLotResident && !r.LeaveRequested);
-                if ((activeResidentCount + pendingCount) < GetMaxNpcs() && _simTicksElapsed >= _nextResidentSpawnSimTick)
+                if (activeResidentCount >= maxResidentSlots)
                 {
-                    var activeHumanIds = CollectActiveHumanIds(lot);
+                    // Resident cap reached: unblock generic visitor arrivals immediately (with 1+ reserved slot in Animado/Lleno).
+                    _residentPoolExhausted = true;
+                }
+                else if ((activeResidentCount + pendingCount) < maxResidentSlots && _simTicksElapsed >= _nextResidentSpawnSimTick)
+                {
+                    var activeHumanIds = new HashSet<uint>(activeHumans.Select(h => h.PersistID));
                     if (activeHumanIds.Count > 0)
                     {
+                        spawnTriggeredThisTick = true;
                         _residentSpawnInFlight = true;
                         _nextResidentSpawnSimTick = _simTicksElapsed + RESIDENT_NEXT_SPAWN_INTERVAL_TICKS;
-                        BeginSpawnNextResidentNpc(lot, activeHumanIds);
+                        BeginSpawnNextResidentNpc(lot, activeHumanIds, effectiveHumanCount);
                     }
                 }
             }
-            // Priority 2: Generic Solo Offline neighbor visitors (only after real residents check completes).
-            else if (genericVisitorsAllowed && (_residentPoolExhausted || !lotOwnerNpcsEnabled))
+
+            // Priority 2: Generic Solo Offline neighbor visitors (never spawn 2 NPCs on the same tick).
+            if (!spawnTriggeredThisTick && genericVisitorsAllowed && (_residentPoolExhausted || !lotOwnerNpcsEnabled))
             {
                 if (residentialQuietHours)
                 {
@@ -627,16 +766,25 @@ namespace FSO.Server.Servers.Lot.Domain
                 else
                 {
                     _loggedQuietHours = false;
-                    int effectiveMaxNpcs = GetEffectiveMaxNpcs(currentHour);
-                    if ((_activeNpcs.Count + pendingCount) < effectiveMaxNpcs && _simTicksElapsed >= _nextSpawnSimTick)
+                    int regularActiveOrPending = _activeNpcs.Values.Count(r => !r.LeaveRequested && !r.IsTemporaryCoopBot) + pendingCount;
+                    long spawnNowTs = Stopwatch.GetTimestamp();
+                    double sinceLastSpawnRealSec = _lastSpawnRealTs == 0
+                        ? MinRealSecondsBetweenSpawns
+                        : (spawnNowTs - _lastSpawnRealTs) / (double)Stopwatch.Frequency;
+
+                    if (regularActiveOrPending < effectiveMaxNpcs
+                        && _simTicksElapsed >= _nextSpawnSimTick
+                        && sinceLastSpawnRealSec >= MinRealSecondsBetweenSpawns)
                     {
-                        _nextSpawnSimTick = _simTicksElapsed + NEXT_SPAWN_INTERVAL_TICKS;
-                        BeginSpawnNextNpc(lot);
+                        var (minInt, maxInt) = NpcPopulationPolicy.GetNextVisitorSpawnIntervalTicks(regularActiveOrPending, effectiveMaxNpcs);
+                        _nextSpawnSimTick = _simTicksElapsed + _rng.Next(minInt, maxInt + 1);
+                        _lastSpawnRealTs = spawnNowTs;
+                        BeginSpawnNextNpc(lot, effectiveHumanCount, activeHumans.Select(h => h.PersistID).ToList());
                     }
                 }
             }
 
-            // Reactive handling (human object tracking, incoming socials, dialogs, stuck watchdog, EOD safety).
+            // Reactive handling (human object tracking, incoming socials, dialogs, stuck watchdog, EOD safety, natural duration).
             if (_simTicksElapsed - _lastReactiveSimTick >= REACTIVE_INTERVAL_TICKS)
             {
                 _lastReactiveSimTick = _simTicksElapsed;
@@ -650,7 +798,15 @@ namespace FSO.Server.Servers.Lot.Domain
                         if (ava != null && ava.KillTimeout == -1)
                         {
                             bool isCoopBot = _coopCoordinator.IsCoopBot(rec.AvatarId);
-                            _brain.HandleReactiveState(lot, ava, _simTicksElapsed, IsNpc, isCoopBot);
+                            _brain.HandleReactiveState(
+                                lot,
+                                ava,
+                                _simTicksElapsed,
+                                IsNpc,
+                                isCoopBot,
+                                isMaintenanceOrAskFood: rec.PendingFoodReadyAnnouncement,
+                                humanActiveStationGuid: _humanActiveStationGuid,
+                                humanActiveStationCategory: _humanActiveStationCategory);
                         }
                     }
 
@@ -690,10 +846,10 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
 
-            // Throttled autonomy evaluation: max 1 NPC per cycle and >= 300ms real time apart.
+            // Throttled autonomy evaluation: max 1 NPC per cycle and >= BrainEvalMinRealMs real time apart.
             long nowTs = Stopwatch.GetTimestamp();
             double elapsedRealMs = (nowTs - _lastBrainEvalTimestamp) * 1000.0 / Stopwatch.Frequency;
-            if (_lastBrainEvalTimestamp != 0 && elapsedRealMs < BRAIN_EVAL_MIN_REAL_MS)
+            if (_lastBrainEvalTimestamp != 0 && elapsedRealMs < BrainEvalMinRealMs)
                 return;
 
             var npcIds = _activeNpcs.Keys.ToList();
@@ -1182,7 +1338,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return ids;
         }
 
-        private void BeginSpawnNextResidentNpc(VM lot, HashSet<uint> activeHumanIds)
+        private void BeginSpawnNextResidentNpc(VM lot, HashSet<uint> activeHumanIds, int humanCount)
         {
             HashSet<uint> excludedIds;
             HashSet<uint> leavingResidentIds;
@@ -1426,15 +1582,20 @@ namespace FSO.Server.Servers.Lot.Domain
                             if (lot.GetAvatarByPersist(chosenId) != null)
                                 return;
 
-                            int maxNpcs = GetMaxNpcs();
+                            int currentHour = lot.Context.Clock?.Hours ?? 12;
+                            int maxNpcs = GetEffectiveMaxNpcs(lot, humanCount, currentHour);
+                            int maxResidents = NpcPopulationPolicy.GetMaxResidentSlots(maxNpcs, GetCurrentDensity());
                             int activeResidentCount = _activeNpcs.Values.Count(r => r.IsLotResident && !r.LeaveRequested);
-                            if (activeResidentCount >= maxNpcs)
+                            if (activeResidentCount >= maxResidents)
+                            {
+                                _residentPoolExhausted = true;
                                 return;
+                            }
 
-                            int activeNonLeavingTotal = _activeNpcs.Values.Count(r => !r.LeaveRequested);
+                            int activeNonLeavingTotal = _activeNpcs.Values.Count(r => !r.LeaveRequested && !r.IsTemporaryCoopBot);
                             if (activeNonLeavingTotal >= maxNpcs)
                             {
-                                var visitorToDismiss = _activeNpcs.Values.FirstOrDefault(r => !r.IsLotResident && !r.LeaveRequested);
+                                var visitorToDismiss = _activeNpcs.Values.FirstOrDefault(r => !r.IsLotResident && !r.IsTemporaryCoopBot && !r.LeaveRequested);
                                 if (visitorToDismiss != null)
                                 {
                                     visitorToDismiss.LeaveRequested = true;
@@ -1448,7 +1609,6 @@ namespace FSO.Server.Servers.Lot.Domain
                                 }
                             }
 
-                            int currentHour = lot.Context.Clock?.Hours ?? 12;
                             ClampResidentArrivalMotives(state.MotiveData, currentHour, IsResidentialLot(), _rng);
 
                             lock (_residentOutfitSnapshots)
@@ -1504,7 +1664,7 @@ namespace FSO.Server.Servers.Lot.Domain
             });
         }
 
-        private void BeginSpawnNextNpc(VM lot)
+        private void BeginSpawnNextNpc(VM lot, int humanCount, List<uint> activeHumanIds)
         {
             HashSet<uint> excludedIds;
             HashSet<uint> recentlyDeparted;
@@ -1562,12 +1722,37 @@ namespace FSO.Server.Servers.Lot.Domain
                     if (candidates.Count == 0)
                         return;
 
-                    // Prefer neighbors who haven't just left so they don't immediately bounce back in.
-                    var freshCandidates = candidates.Where(a => !recentlyDeparted.Contains(a.avatar_id)).ToList();
-                    if (freshCandidates.Count > 0)
-                        candidates = freshCandidates;
+                    // Weighted visitor selection: favor friends of the player and downweight recently departed Sims.
+                    var maxRelByTarget = new Dictionary<uint, int>();
+                    if (activeHumanIds != null)
+                    {
+                        for (int h = 0; h < activeHumanIds.Count; h++)
+                        {
+                            try
+                            {
+                                var humanRels = da.Relationships.GetOutgoing(activeHumanIds[h]);
+                                if (humanRels == null) continue;
+                                for (int r = 0; r < humanRels.Count; r++)
+                                {
+                                    var rel = humanRels[r];
+                                    if (!maxRelByTarget.TryGetValue(rel.to_id, out int prev) || rel.value > prev)
+                                        maxRelByTarget[rel.to_id] = rel.value;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
 
-                    DbAvatar chosen = candidates[_bgRng.Next(candidates.Count)];
+                    var weights = new double[candidates.Count];
+                    for (int c = 0; c < candidates.Count; c++)
+                    {
+                        var cand = candidates[c];
+                        maxRelByTarget.TryGetValue(cand.avatar_id, out int maxRel);
+                        weights[c] = NpcPopulationPolicy.ComputeVisitorWeight(maxRel, recentlyDeparted.Contains(cand.avatar_id));
+                    }
+
+                    int chosenIdx = NpcPopulationPolicy.SelectWeightedIndex(weights, _bgRng.NextDouble());
+                    DbAvatar chosen = candidates[chosenIdx >= 0 ? chosenIdx : 0];
 
                     chosenId = chosen.avatar_id;
                     lock (_pendingSpawns)
@@ -1615,13 +1800,13 @@ namespace FSO.Server.Servers.Lot.Domain
                             if (lot.GetAvatarByPersist(chosenId) != null)
                                 return;
 
-                            if (_activeNpcs.Count >= GetEffectiveMaxNpcs(currentHour))
+                            int activeRegularCount = _activeNpcs.Values.Count(r => !r.LeaveRequested && !r.IsTemporaryCoopBot);
+                            if (activeRegularCount >= GetEffectiveMaxNpcs(lot, humanCount, currentHour))
                                 return;
 
                             int ticksPerMin = Math.Max(30, lot.Context.Clock?.TicksPerMinute ?? 150);
                             int durationMins = Math.Clamp(_config.Archive?.SoloOffline?.NpcVisitDurationMinutes ?? 240, 10, 1440);
-                            double jitter = 0.85 + (_rng.NextDouble() * 0.30);
-                            long visitTicks = Math.Max(30 * 60, (long)(durationMins * ticksPerMin * jitter));
+                            long visitTicks = NpcPopulationPolicy.ComputeVisitDurationTicks(durationMins, ticksPerMin, _rng.NextDouble());
 
                             _activeNpcs[chosenId] = new ActiveNpcRecord
                             {
@@ -1845,9 +2030,23 @@ namespace FSO.Server.Servers.Lot.Domain
             _directCleanCooldownUntilTick = 0;
             _directGardenCooldownUntilTick = 0;
             _ownerBudgetGuardChecked = false;
+            _lastSpawnRealTs = 0;
+            _lastStaggeredLeaveSimTick = _simTicksElapsed - NpcPopulationPolicy.STAGGERED_LEAVE_MIN_INTERVAL_TICKS;
+            _cachedUsableObjectCount = -1;
+            _lastUsableObjectCountSimTick = 0;
+            _waveOffset = 0;
+            _nextWaveChangeSimTick = _simTicksElapsed + WAVE_CHANGE_MIN_TICKS;
+            _lastObservedDensity = GetCurrentDensity();
             _brain.ClearAll();
             _nextResidentSpawnSimTick = _simTicksElapsed + RESIDENT_FIRST_SPAWN_DELAY_TICKS;
             _nextSpawnSimTick = _simTicksElapsed + FIRST_SPAWN_DELAY_TICKS;
+            _lastSpawnRealTs = 0;
+            _lastStaggeredLeaveSimTick = _simTicksElapsed - NpcPopulationPolicy.STAGGERED_LEAVE_MIN_INTERVAL_TICKS;
+            _cachedUsableObjectCount = -1;
+            _lastUsableObjectCountSimTick = 0;
+            _waveOffset = 0;
+            _nextWaveChangeSimTick = _simTicksElapsed + WAVE_CHANGE_MIN_TICKS;
+            _lastObservedDensity = GetCurrentDensity();
             _lastReactiveSimTick = _simTicksElapsed;
             _lastBrainEvalTimestamp = 0;
         }
@@ -1897,6 +2096,13 @@ namespace FSO.Server.Servers.Lot.Domain
             _directCleanCooldownUntilTick = 0;
             _directGardenCooldownUntilTick = 0;
             _ownerBudgetGuardChecked = false;
+            _lastSpawnRealTs = 0;
+            _lastStaggeredLeaveSimTick = _simTicksElapsed - NpcPopulationPolicy.STAGGERED_LEAVE_MIN_INTERVAL_TICKS;
+            _cachedUsableObjectCount = -1;
+            _lastUsableObjectCountSimTick = 0;
+            _waveOffset = 0;
+            _nextWaveChangeSimTick = _simTicksElapsed + WAVE_CHANGE_MIN_TICKS;
+            _lastObservedDensity = GetCurrentDensity();
             _brain.ClearAll();
 
             // Clean up any active native TSO service NPCs (PersistID == 0) before SaveRing().

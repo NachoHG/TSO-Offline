@@ -24,6 +24,13 @@ namespace FSO.Server.Servers.Lot.Domain
         Relaxed
     }
 
+    internal enum NpcActivityDurationKind
+    {
+        None = 0,
+        Leisure = 1,
+        Skill = 2,
+    }
+
     internal enum CoopStationCategory
     {
         None = 0,
@@ -79,6 +86,12 @@ namespace FSO.Server.Servers.Lot.Domain
         private const int STUCK_COOLDOWN_TICKS = 30 * 300;
         private const int STUCK_TIMEOUT_TICKS = 30 * 180;
         private const double STUCK_MIN_REAL_SECONDS = 45.0;
+        private const long NATURAL_LEISURE_MIN_TICKS = 1200;
+        private const long NATURAL_LEISURE_MAX_TICKS = 3000;
+        private const long NATURAL_SKILL_MIN_TICKS = 2700;
+        private const long NATURAL_SKILL_MAX_TICKS = 5400;
+        private const uint GUID_PHONE_TABLE = 0x86E0BBB5;
+        private const uint GUID_PHONE_WALL = 0x6B264238;
 
         private const int NPC_SOCIAL_INIT_MIN_COOLDOWN_TICKS = 30 * 50;
         private const int NPC_SOCIAL_INIT_MAX_COOLDOWN_TICKS = 30 * 95;
@@ -201,7 +214,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private readonly Dictionary<(uint npcId, uint targetId), long> _socialPairCooldownUntilTick = new();
         private readonly Dictionary<(uint npcId, ushort actionUid), long> _pendingSocialSeenTick = new();
         private readonly HashSet<(uint npcId, ushort actionUid)> _respondedSocials = new();
-        private readonly Dictionary<uint, (ushort uid, long startTick, long startRealTs)> _activeActionTracker = new();
+        private readonly Dictionary<uint, (ushort uid, long startTick, long startRealTs, long naturalDurationTicks, NpcActivityDurationKind durationKind)> _activeActionTracker = new();
 
         private bool _hasInitiatedHumanSocial;
         private long _lastHumanSocialInitTick;
@@ -282,7 +295,131 @@ namespace FSO.Server.Servers.Lot.Domain
             return true;
         }
 
-        public void HandleReactiveState(VM vm, VMAvatar npc, long simTick, Func<uint, bool> isNpcFunc = null, bool isCoopEodBot = false)
+        internal static (long minTicks, long maxTicks) GetNaturalDurationRangeTicks(NpcActivityDurationKind kind)
+        {
+            return kind switch
+            {
+                NpcActivityDurationKind.Leisure => (NATURAL_LEISURE_MIN_TICKS, NATURAL_LEISURE_MAX_TICKS),
+                NpcActivityDurationKind.Skill => (NATURAL_SKILL_MIN_TICKS, NATURAL_SKILL_MAX_TICKS),
+                _ => (0, 0),
+            };
+        }
+
+        internal static bool ShouldEndNaturalActivity(
+            NpcActivityDurationKind kind,
+            long elapsedSimTicks,
+            long assignedDurationTicks,
+            bool isCoopBot,
+            bool isMirroringHuman,
+            bool isMaintenanceOrAskFood)
+        {
+            if (kind == NpcActivityDurationKind.None
+                || isCoopBot
+                || isMirroringHuman
+                || isMaintenanceOrAskFood
+                || assignedDurationTicks <= 0)
+            {
+                return false;
+            }
+            return elapsedSimTicks >= assignedDurationTicks;
+        }
+
+        internal NpcActivityDurationKind ClassifyNaturalActivityDuration(
+            VMAvatar npc,
+            VMQueuedAction active,
+            bool isMaintenanceOrAskFood,
+            uint humanActiveStationGuid,
+            CoopStationCategory humanActiveStationCategory)
+        {
+            if (npc == null || active == null || isMaintenanceOrAskFood)
+                return NpcActivityDurationKind.None;
+            if (active.ActionRoutine?.ID == LEAVE_LOT_TREE_ID)
+                return NpcActivityDurationKind.None;
+            if (active.Callee is VMAvatar || active.IconOwner is VMAvatar)
+                return NpcActivityDurationKind.None;
+            if (active.InteractionResult == 0)
+                return NpcActivityDurationKind.None;
+            if (npc.GetMotiveData(VMMotive.SleepState) > 0)
+                return NpcActivityDurationKind.None;
+
+            var callee = active.Callee;
+            string norm = NormalizeInteractionName(active.Name);
+
+            if (callee != null)
+            {
+                uint guid = (callee.MasterDefinition ?? callee.Object?.OBJ)?.GUID ?? 0;
+                if (guid == GUID_PHONE_TABLE || guid == GUID_PHONE_WALL)
+                    return NpcActivityDurationKind.None;
+                if (IsBedObject(callee) || IsShowerOrBathtub(callee) || IsToiletObject(callee) || IsCookingOrFoodObject(callee))
+                    return NpcActivityDurationKind.None;
+            }
+
+            if (norm.Contains("sleep") || norm.Contains("nap")
+                || norm.Contains("shower") || norm.Contains("bath") || norm.Contains("bathe")
+                || norm.Contains("toilet") || norm.Contains("eat") || norm.Contains("meal")
+                || norm.Contains("cook") || norm.Contains("serve") || norm.Contains("snack")
+                || norm.Contains("drink") || norm.Contains("repair") || norm.Contains("clean")
+                || norm.Contains("mop") || norm.Contains("sweep") || norm.Contains("water")
+                || norm.Contains("hire") || norm.Contains("sell") || norm.Contains("scrap")
+                || norm.Contains("clear") || norm.Contains("trash") || norm.Contains("empty")
+                || norm.Contains("dispose") || norm.Contains("throw away") || norm.Contains("unclog")
+                || norm.Contains("make bed") || norm.Contains("wash dishes") || norm.Contains("spray"))
+            {
+                return NpcActivityDurationKind.None;
+            }
+
+            if (callee != null)
+            {
+                var stationCat = ClassifyCoopStation(callee);
+                if (stationCat != CoopStationCategory.None)
+                {
+                    uint candGuid = (callee.MasterDefinition ?? callee.Object?.OBJ)?.GUID ?? 0;
+                    bool mirroringHuman = humanActiveStationCategory != CoopStationCategory.None
+                        && ((humanActiveStationGuid != 0 && candGuid == humanActiveStationGuid)
+                            || stationCat == humanActiveStationCategory);
+                    return mirroringHuman ? NpcActivityDurationKind.None : NpcActivityDurationKind.Skill;
+                }
+
+                var objDef = callee.MasterDefinition ?? callee.Object?.OBJ;
+                if (objDef != null && objDef.RatingSkillFlags != 0)
+                    return NpcActivityDurationKind.Skill;
+            }
+
+            if (norm.Contains("study") || norm.Contains("practice") || norm.Contains("work out")
+                || norm.Contains("exercise") || norm.Contains("paint") || norm.Contains("write"))
+            {
+                return NpcActivityDurationKind.Skill;
+            }
+
+            if (IsStickyRelaxationObject(callee, norm)
+                || IsLeisureOrSkillObject(callee, null, norm)
+                || IsPassiveDecorInteraction(norm))
+            {
+                return NpcActivityDurationKind.Leisure;
+            }
+
+            return NpcActivityDurationKind.None;
+        }
+
+        public void HandleReactiveState(
+            VM vm,
+            VMAvatar npc,
+            long simTick,
+            Func<uint, bool> isNpcFunc = null,
+            bool isCoopEodBot = false)
+        {
+            HandleReactiveState(vm, npc, simTick, isNpcFunc, isCoopEodBot, false, 0, CoopStationCategory.None);
+        }
+
+        internal void HandleReactiveState(
+            VM vm,
+            VMAvatar npc,
+            long simTick,
+            Func<uint, bool> isNpcFunc,
+            bool isCoopEodBot,
+            bool isMaintenanceOrAskFood,
+            uint humanActiveStationGuid = 0,
+            CoopStationCategory humanActiveStationCategory = CoopStationCategory.None)
         {
             if (vm == null || npc == null || npc.Dead || npc.KillTimeout != -1 || npc.Thread == null)
                 return;
@@ -400,13 +537,57 @@ namespace FSO.Server.Servers.Lot.Domain
             long nowRealTs = Stopwatch.GetTimestamp();
             if (!_activeActionTracker.TryGetValue(npcId, out var tracked) || tracked.uid != active.UID)
             {
-                _activeActionTracker[npcId] = (active.UID, simTick, nowRealTs);
+                var durationKind = ClassifyNaturalActivityDuration(
+                    npc, active, isMaintenanceOrAskFood, humanActiveStationGuid, humanActiveStationCategory);
+                long assignedDuration = 0;
+                if (durationKind != NpcActivityDurationKind.None)
+                {
+                    var (minTicks, maxTicks) = GetNaturalDurationRangeTicks(durationKind);
+                    assignedDuration = minTicks + (long)(_rng.NextDouble() * (maxTicks - minTicks));
+                }
+                _activeActionTracker[npcId] = (active.UID, simTick, nowRealTs, assignedDuration, durationKind);
                 return;
+            }
+
+            long elapsedTicks = simTick - tracked.startTick;
+
+            // Natural activity rotation: gracefully finish long leisure/skill actions WITHOUT blacklisting the object.
+            if (active.ActionRoutine?.ID != LEAVE_LOT_TREE_ID
+                && tracked.durationKind != NpcActivityDurationKind.None
+                && tracked.naturalDurationTicks > 0)
+            {
+                bool isMirroringHuman = false;
+                if (active.Callee != null && humanActiveStationCategory != CoopStationCategory.None)
+                {
+                    var activeStationCat = ClassifyCoopStation(active.Callee);
+                    uint activeGuid = (active.Callee.MasterDefinition ?? active.Callee.Object?.OBJ)?.GUID ?? 0;
+                    isMirroringHuman = (humanActiveStationGuid != 0 && activeGuid == humanActiveStationGuid)
+                        || (activeStationCat != CoopStationCategory.None && activeStationCat == humanActiveStationCategory);
+                }
+
+                if (ShouldEndNaturalActivity(
+                    tracked.durationKind,
+                    elapsedTicks,
+                    tracked.naturalDurationTicks,
+                    isCoopEodBot,
+                    isMirroringHuman,
+                    isMaintenanceOrAskFood))
+                {
+                    vm.ForwardCommand(new VMNetInteractionCancelCmd
+                    {
+                        ActorUID = npcId,
+                        ActionUID = active.UID,
+                    });
+                    LOG.Info("NPC '{0}' (id={1}) naturally finished {2} action '{3}' (uid={4}, elapsed={5}).",
+                        npc.Name, npcId, tracked.durationKind, active.Name, active.UID, elapsedTicks);
+                    _activeActionTracker.Remove(npcId);
+                    return;
+                }
             }
 
             double elapsedRealSec = (nowRealTs - tracked.startRealTs) / (double)Stopwatch.Frequency;
             if (active.ActionRoutine?.ID != LEAVE_LOT_TREE_ID
-                && (simTick - tracked.startTick) >= STUCK_TIMEOUT_TICKS
+                && elapsedTicks >= STUCK_TIMEOUT_TICKS
                 && elapsedRealSec >= STUCK_MIN_REAL_SECONDS)
             {
                 if (active.Callee != null)

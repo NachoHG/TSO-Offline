@@ -347,24 +347,29 @@ namespace FSO.SoloOffline.Tests
             Action<IEnumerable<VMAvatar>, bool> saveAvatars = null,
             int maxCommunityNpcs = 4,
             int maxResidentialNpcs = 2,
-            bool playerFreeWill = false)
+            bool playerFreeWill = false,
+            NpcDensity density = NpcDensity.Animado,
+            SoloOfflineConfig soloConfigOverride = null)
         {
+            var soloCfg = soloConfigOverride ?? new SoloOfflineConfig
+            {
+                Enabled = true,
+                EnableNpcNeighbors = true,
+                EnableLotOwnerNpcs = true,
+                EnableResidentLotMaintenance = true,
+                EnableCoopBots = true,
+                EnablePlayerFreeWill = playerFreeWill,
+                NpcDensity = density,
+                MaxNpcsOnCommunityLot = maxCommunityNpcs,
+                MaxNpcsOnResidentialLot = maxResidentialNpcs,
+            };
+
             var config = new LotServerConfiguration
             {
                 Archive = new ArchiveConfiguration
                 {
                     Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
-                    SoloOffline = new SoloOfflineConfig
-                    {
-                        Enabled = true,
-                        EnableNpcNeighbors = true,
-                        EnableLotOwnerNpcs = true,
-                        EnableResidentLotMaintenance = true,
-                        EnableCoopBots = true,
-                        EnablePlayerFreeWill = playerFreeWill,
-                        MaxNpcsOnCommunityLot = maxCommunityNpcs,
-                        MaxNpcsOnResidentialLot = maxResidentialNpcs,
-                    }
+                    SoloOffline = soloCfg,
                 }
             };
 

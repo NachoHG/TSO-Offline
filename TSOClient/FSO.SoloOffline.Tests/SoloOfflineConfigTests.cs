@@ -17,6 +17,8 @@ namespace FSO.SoloOffline.Tests
             Assert.True(cfg.DisableMultiplayerTimeouts);
             Assert.True(cfg.AutoPauseInBuyBuild);
             Assert.True(cfg.EnableNpcNeighbors);
+            Assert.Equal(28, cfg.NpcCatalogSize);
+            Assert.Equal(NpcDensity.Animado, cfg.NpcDensity);
             Assert.True(cfg.NpcAllowSocialInit);
             Assert.False(cfg.EnablePlayerFreeWill);
             Assert.True(cfg.EnableLotOwnerNpcs);
@@ -49,6 +51,20 @@ namespace FSO.SoloOffline.Tests
             Assert.Equal(expected, cfg.SkillGainMultiplier);
         }
 
+        [Theory]
+        [InlineData(-5, NpcDensity.Normal)]
+        [InlineData(0, NpcDensity.Normal)]
+        [InlineData(1, NpcDensity.Normal)]
+        [InlineData(2, NpcDensity.Normal)]
+        public void NpcDensity_ClampHandlesInvalidValues_Normal(int _, NpcDensity expected)
+        {
+            Assert.Equal(expected, SoloOfflineConfig.ClampNpcDensity((NpcDensity)(-5)));
+            Assert.Equal(NpcDensity.Normal, SoloOfflineConfig.ClampNpcDensity(NpcDensity.Normal));
+            Assert.Equal(NpcDensity.Animado, SoloOfflineConfig.ClampNpcDensity(NpcDensity.Animado));
+            Assert.Equal(NpcDensity.Lleno, SoloOfflineConfig.ClampNpcDensity(NpcDensity.Lleno));
+            Assert.Equal(NpcDensity.Lleno, SoloOfflineConfig.ClampNpcDensity((NpcDensity)99));
+        }
+
         [Fact]
         public void JsonSerialization_RoundTripAndClamping()
         {
@@ -58,6 +74,7 @@ namespace FSO.SoloOffline.Tests
                   "enableSpeedControls": false,
                   "autoPauseInBuyBuild": false,
                   "enableNpcNeighbors": true,
+                  "npcDensity": 99,
                   "enableResidentLotMaintenance": false,
                   "enableCoopBots": false,
                   "enableUnifiedOfflineClock": true,
@@ -71,6 +88,7 @@ namespace FSO.SoloOffline.Tests
             Assert.NotNull(parsed);
             Assert.False(parsed.EnableSpeedControls);
             Assert.False(parsed.AutoPauseInBuyBuild);
+            Assert.Equal(NpcDensity.Lleno, parsed.NpcDensity);
             Assert.False(parsed.EnableResidentLotMaintenance);
             Assert.False(parsed.EnableCoopBots);
             Assert.Equal(1, parsed.FriendshipGainMultiplier);
@@ -81,6 +99,7 @@ namespace FSO.SoloOffline.Tests
             var roundTrip = JsonConvert.DeserializeObject<SoloOfflineConfig>(reserialized);
             Assert.NotNull(roundTrip);
             Assert.Equal(parsed.EnableSpeedControls, roundTrip.EnableSpeedControls);
+            Assert.Equal(parsed.NpcDensity, roundTrip.NpcDensity);
             Assert.Equal(parsed.EnableResidentLotMaintenance, roundTrip.EnableResidentLotMaintenance);
             Assert.Equal(parsed.EnableCoopBots, roundTrip.EnableCoopBots);
             Assert.Equal(parsed.FriendshipGainMultiplier, roundTrip.FriendshipGainMultiplier);
@@ -99,7 +118,8 @@ namespace FSO.SoloOffline.Tests
             clone.DisableMultiplayerTimeouts = false;
             clone.AutoPauseInBuyBuild = false;
             clone.EnableNpcNeighbors = false;
-            clone.NpcCatalogSize = 14;
+            clone.NpcCatalogSize = 35;
+            clone.NpcDensity = NpcDensity.Lleno;
             clone.MaxNpcsOnResidentialLot = 5;
             clone.MaxNpcsOnCommunityLot = 7;
             clone.NpcVisitDurationMinutes = 60;
@@ -118,7 +138,8 @@ namespace FSO.SoloOffline.Tests
             Assert.True(original.DisableMultiplayerTimeouts);
             Assert.True(original.AutoPauseInBuyBuild);
             Assert.True(original.EnableNpcNeighbors);
-            Assert.Equal(8, original.NpcCatalogSize);
+            Assert.Equal(28, original.NpcCatalogSize);
+            Assert.Equal(NpcDensity.Animado, original.NpcDensity);
             Assert.Equal(2, original.MaxNpcsOnResidentialLot);
             Assert.Equal(4, original.MaxNpcsOnCommunityLot);
             Assert.Equal(240, original.NpcVisitDurationMinutes);

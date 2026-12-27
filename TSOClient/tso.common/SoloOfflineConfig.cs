@@ -2,6 +2,13 @@ using Newtonsoft.Json;
 
 namespace FSO.Common
 {
+    public enum NpcDensity
+    {
+        Normal = 0,
+        Animado = 1,
+        Lleno = 2,
+    }
+
     /// <summary>
     /// Feature toggles for the single-player Solo Offline experience.
     /// All options are ignored when ArchiveConfigFlags.Offline or
@@ -18,6 +25,14 @@ namespace FSO.Common
             if (value <= 1) return 1;
             if (value >= 3) return 3;
             return 2;
+        }
+
+        public static NpcDensity ClampNpcDensity(NpcDensity value)
+        {
+            int raw = (int)value;
+            if (raw <= (int)NpcDensity.Normal) return NpcDensity.Normal;
+            if (raw >= (int)NpcDensity.Lleno) return NpcDensity.Lleno;
+            return NpcDensity.Animado;
         }
 
         [JsonProperty("enabled")]
@@ -40,6 +55,7 @@ namespace FSO.Common
         private volatile int _friendshipGainMultiplier = 2;
         private volatile int _skillGainMultiplier = 2;
         private volatile bool _removeSoloSkillPenalty = true;
+        private volatile int _npcDensity = (int)NpcDensity.Animado;
 
         [JsonProperty("autoPauseInBuyBuild")]
         public bool AutoPauseInBuyBuild
@@ -56,7 +72,14 @@ namespace FSO.Common
         }
 
         [JsonProperty("npcCatalogSize")]
-        public int NpcCatalogSize { get; set; } = 8;
+        public int NpcCatalogSize { get; set; } = 28;
+
+        [JsonProperty("npcDensity")]
+        public NpcDensity NpcDensity
+        {
+            get => (NpcDensity)_npcDensity;
+            set => _npcDensity = (int)ClampNpcDensity(value);
+        }
 
         [JsonProperty("maxNpcsOnResidentialLot")]
         public int MaxNpcsOnResidentialLot { get; set; } = 2;
@@ -140,6 +163,7 @@ namespace FSO.Common
                 AutoPauseInBuyBuild = AutoPauseInBuyBuild,
                 EnableNpcNeighbors = EnableNpcNeighbors,
                 NpcCatalogSize = NpcCatalogSize,
+                NpcDensity = NpcDensity,
                 MaxNpcsOnResidentialLot = MaxNpcsOnResidentialLot,
                 MaxNpcsOnCommunityLot = MaxNpcsOnCommunityLot,
                 NpcVisitDurationMinutes = NpcVisitDurationMinutes,
