@@ -132,6 +132,7 @@ namespace FSO.Server.Servers.Lot.Domain
             public long LastDecisionSimTick;
             public long IdleSinceSimTick = -1;
             public long NextDecisionSimTick;
+            public long NextReactiveSimTick;
             public long GraceUntilSimTick;
             public short PendingTargetLeaderObjId;
             public long PendingTargetUntilSimTick;
@@ -171,6 +172,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private readonly Dictionary<short, uint> _botOwnedStationLeaders = new();
         private readonly HashSet<short> _humanOwnedStationLeaders = new();
         private readonly CoopBotCoordinator _coopCoordinator = new();
+        private readonly SocialSupportPlanner _socialSupport = new();
         private readonly NpcAutonomyBrain _brain = new();
         private readonly Random _rng = new();
         private readonly Random _bgRng = new();
@@ -181,6 +183,20 @@ namespace FSO.Server.Servers.Lot.Domain
 
         internal double MinRealSecondsBetweenSpawns { get; set; } = NpcPopulationPolicy.MIN_REAL_SECONDS_BETWEEN_SPAWNS;
         internal double BrainEvalMinRealMs { get; set; } = BRAIN_EVAL_MIN_REAL_MS;
+        internal SocialSupportPlanner SocialSupport => _socialSupport;
+        internal double SocialSupportMinRealSeconds
+        {
+            get => _socialSupport.MinRealSecondsBetweenSupport;
+            set => _socialSupport.MinRealSecondsBetweenSupport = value;
+        }
+
+        internal static double GetAdaptiveBrainEvalIntervalMs(int waitingNpcCount, double baseMs)
+        {
+            if (baseMs <= 0.0) return 0.0;
+            if (waitingNpcCount >= 10) return baseMs / 3.0;
+            if (waitingNpcCount >= 5) return baseMs * 0.5;
+            return baseMs;
+        }
 
         private long _simTicksElapsed;
         private long _nextResidentSpawnSimTick = RESIDENT_FIRST_SPAWN_DELAY_TICKS;
@@ -204,6 +220,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private short _pendingFreeWillParam0;
         private long _pendingFreeWillUntilSimTick;
         private ushort _activeFreeWillActionUid;
+        private short _activeFreeWillLeaderId;
         private long _activeFreeWillStartedSimTick;
         private long _lastFreeWillCancelCheckSimTick;
         private bool _wasNpcNeighborsEnabled;
@@ -290,6 +307,12 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             return IsNpcNeighborsMasterEnabled()
                 && (_config.Archive?.SoloOffline?.EnableLotOwnerNpcs ?? true);
+        }
+
+        private bool IsSocialSupportEnabled()
+        {
+            return IsNpcNeighborsMasterEnabled()
+                && (_config.Archive?.SoloOffline?.EnableSocialSupport ?? true);
         }
 
         private bool IsResidentLotMaintenanceEnabled()
@@ -508,6 +531,7 @@ namespace FSO.Server.Servers.Lot.Domain
                             _pendingFreeWillParam0 = fwIcmd.Param0;
                             _pendingFreeWillUntilSimTick = _simTicksElapsed + PLAYER_FREE_WILL_PENDING_TICKS;
                             _activeFreeWillActionUid = 0;
+                            _activeFreeWillLeaderId = 0;
                             _activeFreeWillStartedSimTick = 0;
                         }
                         LOG.Info("Player FreeWill '{0}' (id={1}) decision: {2}", humanAvatar.Name, humanAvatar.PersistID, fwSummary);
@@ -784,7 +808,8 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
 
-            // Reactive handling (human object tracking, incoming socials, dialogs, stuck watchdog, EOD safety, natural duration).
+            // Reactive handling: global human tracking + social support watchdog every 15 ticks,
+            // and per-NPC reactive checks staggered by avatarId % REACTIVE_INTERVAL_TICKS.
             if (_simTicksElapsed - _lastReactiveSimTick >= REACTIVE_INTERVAL_TICKS)
             {
                 _lastReactiveSimTick = _simTicksElapsed;
@@ -792,25 +817,44 @@ namespace FSO.Server.Servers.Lot.Domain
 
                 if (_activeNpcs.Count > 0)
                 {
-                    foreach (var rec in _activeNpcs.Values)
+                    var expiredSupports = _socialSupport.CheckActiveSupportWatchdog(lot, _simTicksElapsed, Stopwatch.GetTimestamp(), _rng.NextDouble());
+                    for (int s = 0; s < expiredSupports.Count; s++)
                     {
-                        var ava = lot.GetAvatarByPersist(rec.AvatarId);
-                        if (ava != null && ava.KillTimeout == -1)
+                        var (sNpcId, sActionUid) = expiredSupports[s];
+                        lot.ForwardCommand(new VMNetInteractionCancelCmd
                         {
-                            bool isCoopBot = _coopCoordinator.IsCoopBot(rec.AvatarId);
-                            _brain.HandleReactiveState(
-                                lot,
-                                ava,
-                                _simTicksElapsed,
-                                IsNpc,
-                                isCoopBot,
-                                isMaintenanceOrAskFood: rec.PendingFoodReadyAnnouncement,
-                                humanActiveStationGuid: _humanActiveStationGuid,
-                                humanActiveStationCategory: _humanActiveStationCategory);
-                        }
+                            ActorUID = sNpcId,
+                            ActionUID = sActionUid,
+                        });
+                        LOG.Info("SocialSupport: cancelled timed-out support action (npc={0}, uid={1}).", sNpcId, sActionUid);
                     }
 
                     UpdatePendingFoodAnnouncements(lot, humanAvatar);
+                }
+            }
+
+            if (_activeNpcs.Count > 0)
+            {
+                foreach (var rec in _activeNpcs.Values)
+                {
+                    if (_simTicksElapsed < rec.NextReactiveSimTick)
+                        continue;
+                    rec.NextReactiveSimTick = _simTicksElapsed + REACTIVE_INTERVAL_TICKS;
+
+                    var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                    if (ava != null && ava.KillTimeout == -1)
+                    {
+                        bool isCoopBot = _coopCoordinator.IsCoopBot(rec.AvatarId);
+                        _brain.HandleReactiveState(
+                            lot,
+                            ava,
+                            _simTicksElapsed,
+                            IsNpc,
+                            isCoopBot,
+                            isMaintenanceOrAskFood: rec.PendingFoodReadyAnnouncement,
+                            humanActiveStationGuid: _humanActiveStationGuid,
+                            humanActiveStationCategory: _humanActiveStationCategory);
+                    }
                 }
             }
 
@@ -846,14 +890,71 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
 
-            // Throttled autonomy evaluation: max 1 NPC per cycle and >= BrainEvalMinRealMs real time apart.
-            long nowTs = Stopwatch.GetTimestamp();
-            double elapsedRealMs = (nowTs - _lastBrainEvalTimestamp) * 1000.0 / Stopwatch.Frequency;
-            if (_lastBrainEvalTimestamp != 0 && elapsedRealMs < BrainEvalMinRealMs)
-                return;
-
             var npcIds = _activeNpcs.Keys.ToList();
             if (npcIds.Count == 0) return;
+
+            // Count ready NPCs waiting for autonomy so thinking interval adapts to lot crowd size.
+            int waitingReadyCount = 0;
+            int bestIdx = -1;
+            bool bestIsUrgent = false;
+            long bestIdleSince = long.MaxValue;
+            VMAvatar bestAva = null;
+            ActiveNpcRecord bestRec = null;
+
+            for (int i = 0; i < npcIds.Count; i++)
+            {
+                int rotatedIdx = (_roundRobinIndex + i) % npcIds.Count;
+                uint candidateId = npcIds[rotatedIdx];
+                if (!_activeNpcs.TryGetValue(candidateId, out var rec) || rec.LeaveRequested)
+                    continue;
+                if (_coopCoordinator.IsCoopBot(candidateId))
+                    continue;
+                if (_socialSupport.IsNpcInActiveSession(candidateId))
+                    continue;
+                if (_simTicksElapsed < rec.NextDecisionSimTick)
+                    continue;
+                if (_simTicksElapsed - rec.LastDecisionSimTick < NPC_DECISION_COOLDOWN_TICKS)
+                    continue;
+
+                var ava = lot.GetAvatarByPersist(candidateId);
+                if (ava == null || !NpcAutonomyBrain.IsAvatarIdle(ava))
+                    continue;
+
+                waitingReadyCount++;
+                bool isUrgent = NpcAutonomyBrain.HasUrgentNeed(ava);
+                long idleSince = rec.IdleSinceSimTick >= 0 ? rec.IdleSinceSimTick : _simTicksElapsed;
+                bool isBetter = bestIdx < 0
+                    || (isUrgent && !bestIsUrgent)
+                    || (isUrgent == bestIsUrgent && idleSince < bestIdleSince);
+                if (isBetter)
+                {
+                    bestIdx = rotatedIdx;
+                    bestIsUrgent = isUrgent;
+                    bestIdleSince = idleSince;
+                    bestAva = ava;
+                    bestRec = rec;
+                }
+            }
+
+            // Adaptive throttled autonomy evaluation: max 1 NPC decision per tick.
+            long nowTs = Stopwatch.GetTimestamp();
+            double elapsedRealMs = (nowTs - _lastBrainEvalTimestamp) * 1000.0 / Stopwatch.Frequency;
+            double minEvalMs = GetAdaptiveBrainEvalIntervalMs(Math.Max(waitingReadyCount, _activeNpcs.Count > 0 ? 1 : 0), BrainEvalMinRealMs);
+            if (_lastBrainEvalTimestamp != 0 && minEvalMs > 0.0 && elapsedRealMs < minEvalMs)
+                return;
+
+            // Non-intrusive social support (continuous "greening" session: Applaud / Serenade / Laugh / solo Talk To).
+            if (!IsSocialSupportEnabled() || _coopCoordinator.HasActiveSession)
+            {
+                _socialSupport.AbortAllSessions(_simTicksElapsed, nowTs);
+            }
+            else if (activeHumans.Count > 0 && TryDispatchSocialSupport(lot, activeHumans, nowTs))
+            {
+                return;
+            }
+
+            if (bestIdx < 0 || bestAva == null || bestRec == null)
+                return;
 
             bool allowSocialInit = _config.Archive?.SoloOffline?.NpcAllowSocialInit ?? true;
             bool humanIdleReady = _humanIdleSinceSimTick >= 0
@@ -862,110 +963,99 @@ namespace FSO.Server.Servers.Lot.Domain
                 && humanAvatar != null
                 && !NpcAutonomyBrain.IsCriticalPrivateHumanAction(humanAvatar);
             bool humanEligibleForSocial = humanIdleReady || humanOnSafeFreeWill;
-            HashSet<short> protectedHumanObjIds = null;
-            Dictionary<short, int> npcObjUsageCounts = null;
-            HashSet<uint> leavingNpcIds = null;
+            var protectedHumanObjIds = CollectProtectedHumanLeaderObjIds(lot);
 
-            for (int i = 0; i < npcIds.Count; i++)
+            // Clean up/sell bot's own finished station work before wandering away or leaving stations blocked.
+            if (coopBotsEnabled
+                && bestRec.LastWorkedStationLeaderId != 0
+                && _simTicksElapsed >= bestRec.NextStationCleanupSimTick
+                && TryDispatchBotStationCleanup(lot, bestAva, bestRec, protectedHumanObjIds))
             {
-                uint candidateId = npcIds[(_roundRobinIndex + i) % npcIds.Count];
-                if (!_activeNpcs.TryGetValue(candidateId, out var rec) || rec.LeaveRequested)
-                    continue;
-
-                if (_coopCoordinator.IsCoopBot(candidateId))
-                    continue;
-
-                if (_simTicksElapsed < rec.NextDecisionSimTick)
-                    continue;
-
-                if (_simTicksElapsed - rec.LastDecisionSimTick < NPC_DECISION_COOLDOWN_TICKS)
-                    continue;
-
-                var ava = lot.GetAvatarByPersist(candidateId);
-                if (ava == null || !NpcAutonomyBrain.IsAvatarIdle(ava))
-                    continue;
-
-                protectedHumanObjIds ??= CollectProtectedHumanLeaderObjIds(lot);
-
-                // Clean up/sell bot's own finished station work before wandering away or leaving stations blocked.
-                if (coopBotsEnabled
-                    && rec.LastWorkedStationLeaderId != 0
-                    && _simTicksElapsed >= rec.NextStationCleanupSimTick
-                    && TryDispatchBotStationCleanup(lot, ava, rec, protectedHumanObjIds))
-                {
-                    rec.LastDecisionSimTick = _simTicksElapsed;
-                    _lastBrainEvalTimestamp = nowTs;
-                    _roundRobinIndex = (_roundRobinIndex + i + 1) % npcIds.Count;
-                    break;
-                }
-
-                npcObjUsageCounts ??= CollectNpcObjectUsageCounts(lot);
-                leavingNpcIds ??= new HashSet<uint>(_activeNpcs.Values.Where(r => r.LeaveRequested).Select(r => r.AvatarId));
-
-                rec.LastDecisionSimTick = _simTicksElapsed;
+                bestRec.LastDecisionSimTick = _simTicksElapsed;
                 _lastBrainEvalTimestamp = nowTs;
-                _roundRobinIndex = (_roundRobinIndex + i + 1) % npcIds.Count;
+                _roundRobinIndex = (bestIdx + 1) % npcIds.Count;
+                return;
+            }
 
-                var ctx = new NpcDecisionContext
-                {
-                    SimTick = _simTicksElapsed,
-                    IsResidentialLot = isResidential,
-                    IsLotResident = rec.IsLotResident,
-                    CurrentHour = currentHour,
-                    AllowSocialInit = allowSocialInit,
-                    HumanEligibleForSocial = humanEligibleForSocial,
-                    IsPlayerFreeWill = false,
-                    EnableCoopBots = coopBotsEnabled,
-                    HumanActiveStationGuid = _humanActiveStationGuid,
-                    HumanActiveStationCategory = _humanActiveStationCategory,
-                    HumanOwnedStationLeaderIds = _humanOwnedStationLeaders,
-                    SuppressCoopMirroring = rec.PendingFoodReadyAnnouncement,
-                    ProtectedHumanLeaderObjIds = protectedHumanObjIds,
-                    NpcObjectUsageCounts = npcObjUsageCounts,
-                    LeavingNpcIds = leavingNpcIds,
-                    IsNpcFunc = IsNpc,
-                };
+            var npcObjUsageCounts = CollectNpcObjectUsageCounts(lot);
+            var leavingNpcIds = new HashSet<uint>(_activeNpcs.Values.Where(r => r.LeaveRequested).Select(r => r.AvatarId));
+            var (activeNpcPositions, roomNpcOccupancy, activeActivityCounts) = CollectNpcSpatialAndActivityContext(lot, bestAva.PersistID);
+            var (freeToiletCount, freeFridgeCount) = CountFreeToiletsAndFridges(lot, npcObjUsageCounts, protectedHumanObjIds);
 
-                var cmd = _brain.DecideNextAction(lot, ava, ctx, out string decisionSummary);
-                if (!string.IsNullOrEmpty(decisionSummary))
-                {
-                    LOG.Info("NPC '{0}' (id={1}) decision: {2}", ava.Name, candidateId, decisionSummary);
-                }
+            bestRec.LastDecisionSimTick = _simTicksElapsed;
+            _lastBrainEvalTimestamp = nowTs;
+            _roundRobinIndex = (bestIdx + 1) % npcIds.Count;
 
-                if (cmd != null)
+            uint bestId = bestAva.PersistID;
+            var ctx = new NpcDecisionContext
+            {
+                SimTick = _simTicksElapsed,
+                IsResidentialLot = isResidential,
+                IsLotResident = bestRec.IsLotResident,
+                CurrentHour = currentHour,
+                AllowSocialInit = allowSocialInit,
+                HumanEligibleForSocial = humanEligibleForSocial,
+                IsPlayerFreeWill = false,
+                EnableCoopBots = coopBotsEnabled,
+                HumanActiveStationGuid = _humanActiveStationGuid,
+                HumanActiveStationCategory = _humanActiveStationCategory,
+                HumanOwnedStationLeaderIds = _humanOwnedStationLeaders,
+                SuppressCoopMirroring = bestRec.PendingFoodReadyAnnouncement,
+                ProtectedHumanLeaderObjIds = protectedHumanObjIds,
+                NpcObjectUsageCounts = npcObjUsageCounts,
+                ActiveNpcPositions = activeNpcPositions,
+                RoomNpcOccupancy = roomNpcOccupancy,
+                ActiveNpcActivityCounts = activeActivityCounts,
+                FreeToiletCount = freeToiletCount,
+                FreeFridgeCount = freeFridgeCount,
+                HasHumanOnLot = activeHumans.Count > 0,
+                LeavingNpcIds = leavingNpcIds,
+                IsNpcFunc = IsNpc,
+            };
+
+            var cmd = _brain.DecideNextAction(lot, bestAva, ctx, out string decisionSummary);
+            if (!string.IsNullOrEmpty(decisionSummary))
+            {
+                LOG.Info("NPC '{0}' (id={1}) decision: {2}", bestAva.Name, bestId, decisionSummary);
+            }
+
+            if (cmd != null)
+            {
+                bestRec.IdleSinceSimTick = -1;
+                bestRec.NextDecisionSimTick = _simTicksElapsed + _rng.Next(120, 240);
+                if (cmd is VMNetInteractionCmd icmd)
                 {
-                    rec.IdleSinceSimTick = -1;
-                    rec.NextDecisionSimTick = _simTicksElapsed + _rng.Next(120, 240);
-                    if (cmd is VMNetInteractionCmd icmd)
+                    var targetEnt = lot.GetObjectById(icmd.CalleeID);
+                    short leaderId = ResolveLeaderId(targetEnt);
+                    if (leaderId != 0)
                     {
-                        var targetEnt = lot.GetObjectById(icmd.CalleeID);
-                        short leaderId = ResolveLeaderId(targetEnt);
-                        if (leaderId != 0)
-                        {
-                            rec.PendingTargetLeaderObjId = leaderId;
-                            rec.PendingTargetUntilSimTick = _simTicksElapsed + PENDING_TARGET_HOLD_TICKS;
+                        bestRec.PendingTargetLeaderObjId = leaderId;
+                        bestRec.PendingTargetUntilSimTick = _simTicksElapsed + PENDING_TARGET_HOLD_TICKS;
 
-                            var leaderEnt = lot.GetObjectById(leaderId);
-                            var stationCat = _brain.ClassifyCoopStation(leaderEnt);
-                            if (NpcAutonomyBrain.IsPayoutWorkStation(stationCat)
-                                && !_humanOwnedStationLeaders.Contains(leaderId))
-                            {
-                                _botOwnedStationLeaders[leaderId] = candidateId;
-                                rec.LastWorkedStationLeaderId = leaderId;
-                                rec.LastWorkedStationSimTick = _simTicksElapsed;
-                                rec.NextStationCleanupSimTick = _simTicksElapsed + 180;
-                                rec.StationCleanupAttempts = 0;
-                            }
+                        var leaderEnt = lot.GetObjectById(leaderId);
+                        var stationCat = _brain.ClassifyCoopStation(leaderEnt);
+                        if (NpcAutonomyBrain.IsPayoutWorkStation(stationCat)
+                            && !_humanOwnedStationLeaders.Contains(leaderId))
+                        {
+                            _botOwnedStationLeaders[leaderId] = bestId;
+                            bestRec.LastWorkedStationLeaderId = leaderId;
+                            bestRec.LastWorkedStationSimTick = _simTicksElapsed;
+                            bestRec.NextStationCleanupSimTick = _simTicksElapsed + 180;
+                            bestRec.StationCleanupAttempts = 0;
                         }
                     }
-                    lot.ForwardCommand(cmd);
                 }
-                else
-                {
-                    rec.NextDecisionSimTick = _simTicksElapsed + _rng.Next(150, 300);
-                }
-                break;
+                lot.ForwardCommand(cmd);
             }
+            else
+            {
+                bestRec.NextDecisionSimTick = _simTicksElapsed + _rng.Next(150, 300);
+            }
+        }
+
+        private static bool IsInternalAutoContinuation(VMQueuedAction q)
+        {
+            return q != null && (q.Mode == VMQueueMode.ParentIdle || q.Flags.HasFlag(TTABFlags.FSOSkipPermissions));
         }
 
         private VMAvatar UpdateHumanIdleState(VM lot)
@@ -985,6 +1075,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 _humanIdleSinceSimTick = -1;
                 _humanIdleSinceRealTs = 0;
                 _activeFreeWillActionUid = 0;
+                _activeFreeWillLeaderId = 0;
                 _activeFreeWillStartedSimTick = 0;
                 _pendingFreeWillUntilSimTick = 0;
                 return null;
@@ -997,37 +1088,39 @@ namespace FSO.Server.Servers.Lot.Domain
                 _pendingFreeWillUntilSimTick = 0;
             }
 
-            int nonIdleCount = 0;
-            FSO.SimAntics.Engine.VMQueuedAction soleAction = null;
+            // Separate real user-dispatched actions from BHAV-pushed internal continuations (ParentIdle / FSOSkipPermissions)
+            // and ignore VMQueueMode.ParentExit (automatic exit step of beds/chairs, never a competing player order).
+            var userActions = new List<VMQueuedAction>();
+            var internalActions = new List<VMQueuedAction>();
             var queue = human.Thread.Queue;
             for (int i = 0; i < queue.Count; i++)
             {
                 var q = queue[i];
                 if (q == null) continue;
-                if (q.Mode == FSO.SimAntics.Engine.VMQueueMode.Idle || q.Priority <= (short)FSO.SimAntics.Engine.VMQueuePriority.Idle)
+                if (q.Mode == VMQueueMode.Idle || q.Priority <= (short)VMQueuePriority.Idle)
                     continue;
-                nonIdleCount++;
-                soleAction = q;
-                if (nonIdleCount > 1) break;
+                if (q.Mode == VMQueueMode.ParentExit)
+                    continue;
+
+                if (IsInternalAutoContinuation(q))
+                    internalActions.Add(q);
+                else
+                    userActions.Add(q);
             }
 
-            if (nonIdleCount == 0)
+            if (userActions.Count == 0 && internalActions.Count == 0)
             {
                 _activeFreeWillActionUid = 0;
+                _activeFreeWillLeaderId = 0;
                 _activeFreeWillStartedSimTick = 0;
             }
-            else if (nonIdleCount > 1)
+            else if (_pendingFreeWillUntilSimTick > 0)
             {
-                _activeFreeWillActionUid = 0;
-                _activeFreeWillStartedSimTick = 0;
-                _pendingFreeWillUntilSimTick = 0;
-            }
-            else
-            {
-                if (_pendingFreeWillUntilSimTick > 0)
+                // Strict invariant #5: only adopt when there is exactly one user-dispatched action matching
+                // callee/leader + InteractionNumber + Param0 identically to what FreeWill sent.
+                if (userActions.Count == 1)
                 {
-                    // The interaction must match too: if the VM rejected our order, this could be the player's own
-                    // order on the same object, which must never be adopted (and later cancelled) as automatic.
+                    var soleAction = userActions[0];
                     if (soleAction.Callee != null
                         && (soleAction.InteractionNumber & int.MaxValue) == _pendingFreeWillInteraction
                         && (soleAction.Args == null || soleAction.Args.Length == 0 || soleAction.Args[0] == _pendingFreeWillParam0)
@@ -1035,34 +1128,100 @@ namespace FSO.Server.Servers.Lot.Domain
                             || (_pendingFreeWillLeaderId != 0 && ResolveLeaderId(soleAction.Callee) == _pendingFreeWillLeaderId)))
                     {
                         _activeFreeWillActionUid = soleAction.UID;
+                        _activeFreeWillLeaderId = ResolveLeaderId(soleAction.Callee);
                         _activeFreeWillStartedSimTick = _simTicksElapsed;
                         _pendingFreeWillUntilSimTick = 0;
                     }
                     else
                     {
                         _activeFreeWillActionUid = 0;
+                        _activeFreeWillLeaderId = 0;
                         _activeFreeWillStartedSimTick = 0;
                         _pendingFreeWillUntilSimTick = 0;
                     }
                 }
-                else if (_activeFreeWillActionUid != 0 && soleAction.UID != _activeFreeWillActionUid)
+                else if (userActions.Count > 1)
                 {
                     _activeFreeWillActionUid = 0;
+                    _activeFreeWillLeaderId = 0;
                     _activeFreeWillStartedSimTick = 0;
+                    _pendingFreeWillUntilSimTick = 0;
+                }
+            }
+            else if (_activeFreeWillActionUid != 0)
+            {
+                // Any new user-dispatched order immediately cancels automatic ownership.
+                bool hasCompetingUserOrder = false;
+                bool trackedStillInQueue = false;
+                for (int i = 0; i < userActions.Count; i++)
+                {
+                    if (userActions[i].UID == _activeFreeWillActionUid)
+                        trackedStillInQueue = true;
+                    else
+                        hasCompetingUserOrder = true;
+                }
+
+                if (hasCompetingUserOrder)
+                {
+                    _activeFreeWillActionUid = 0;
+                    _activeFreeWillLeaderId = 0;
+                    _activeFreeWillStartedSimTick = 0;
+                }
+                else if (!trackedStillInQueue)
+                {
+                    for (int i = 0; i < internalActions.Count; i++)
+                    {
+                        if (internalActions[i].UID == _activeFreeWillActionUid)
+                        {
+                            trackedStillInQueue = true;
+                            break;
+                        }
+                    }
+
+                    // Follow BHAV internal Sleep/ParentIdle continuation ONLY on the exact same multitile object
+                    // when no user action exists in queue.
+                    if (!trackedStillInQueue && userActions.Count == 0 && _activeFreeWillLeaderId != 0)
+                    {
+                        short containerLeader = ResolveLeaderId(human.Container);
+                        VMQueuedAction continuation = null;
+                        for (int i = 0; i < internalActions.Count; i++)
+                        {
+                            var ia = internalActions[i];
+                            short iaLeader = ResolveLeaderId(ia.Callee);
+                            if (iaLeader == _activeFreeWillLeaderId || containerLeader == _activeFreeWillLeaderId)
+                            {
+                                continuation = ia;
+                                break;
+                            }
+                        }
+
+                        if (continuation != null)
+                        {
+                            _activeFreeWillActionUid = continuation.UID;
+                            trackedStillInQueue = true;
+                        }
+                    }
+
+                    if (!trackedStillInQueue)
+                    {
+                        _activeFreeWillActionUid = 0;
+                        _activeFreeWillLeaderId = 0;
+                        _activeFreeWillStartedSimTick = 0;
+                    }
                 }
             }
 
             var active = human.Thread.ActiveAction;
             bool activeIsIdle = active == null
-                || active.Mode == FSO.SimAntics.Engine.VMQueueMode.Idle
-                || active.Priority <= (short)FSO.SimAntics.Engine.VMQueuePriority.Idle;
+                || active.Mode == VMQueueMode.Idle
+                || active.Priority <= (short)VMQueuePriority.Idle;
 
             bool strictlyIdle = NpcAutonomyBrain.IsAvatarIdle(human)
                 && activeIsIdle
                 && human.Thread.EODConnection == null
                 && human.Thread.BlockingState == null
                 && !NpcAutonomyBrain.HasPendingIncomingSocial(human)
-                && human.GetMotiveData(VMMotive.SleepState) <= 0;
+                && human.GetMotiveData(VMMotive.SleepState) == 0;
 
             if (strictlyIdle)
             {
@@ -1088,23 +1247,35 @@ namespace FSO.Server.Servers.Lot.Domain
             if (human.Thread.EODConnection != null || _coopCoordinator.HasActiveSession)
                 return false;
 
-            int nonIdleCount = 0;
-            FSO.SimAntics.Engine.VMQueuedAction soleAction = null;
+            VMQueuedAction soleAction = null;
             var queue = human.Thread.Queue;
             for (int i = 0; i < queue.Count; i++)
             {
                 var q = queue[i];
                 if (q == null) continue;
-                if (q.Mode == FSO.SimAntics.Engine.VMQueueMode.Idle || q.Priority <= (short)FSO.SimAntics.Engine.VMQueuePriority.Idle)
+                if (q.Mode == VMQueueMode.Idle || q.Priority <= (short)VMQueuePriority.Idle)
                     continue;
-                nonIdleCount++;
-                soleAction = q;
-                if (nonIdleCount > 1) break;
+                if (q.Mode == VMQueueMode.ParentExit)
+                    continue;
+
+                if (q.UID == _activeFreeWillActionUid)
+                {
+                    soleAction = q;
+                }
+                else if (!IsInternalAutoContinuation(q))
+                {
+                    // Competing manual user action in queue -> drop automatic tracking immediately.
+                    _activeFreeWillActionUid = 0;
+                    _activeFreeWillLeaderId = 0;
+                    _activeFreeWillStartedSimTick = 0;
+                    return false;
+                }
             }
 
-            if (nonIdleCount != 1 || soleAction == null || soleAction.UID != _activeFreeWillActionUid)
+            if (soleAction == null || soleAction.UID != _activeFreeWillActionUid)
             {
                 _activeFreeWillActionUid = 0;
+                _activeFreeWillLeaderId = 0;
                 _activeFreeWillStartedSimTick = 0;
                 return false;
             }
@@ -1114,7 +1285,7 @@ namespace FSO.Server.Servers.Lot.Domain
             bool isBed = callee != null && NpcAutonomyBrain.IsBedObject(callee);
             bool isShowerOrTub = callee != null && NpcAutonomyBrain.IsShowerOrBathtub(callee);
             bool isHotTub = NpcAutonomyBrain.IsHotTubObject(callee);
-            bool isSleepingOrBed = human.GetMotiveData(VMMotive.SleepState) > 0
+            bool isSleepingOrBed = human.GetMotiveData(VMMotive.SleepState) != 0
                 || isBed
                 || normName.Contains("sleep")
                 || normName.Contains("nap");
@@ -1159,6 +1330,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
             ushort actionUid = _activeFreeWillActionUid;
             _activeFreeWillActionUid = 0;
+            _activeFreeWillLeaderId = 0;
             _activeFreeWillStartedSimTick = 0;
             _lastPlayerFreeWillDecisionSimTick = _simTicksElapsed - PLAYER_FREE_WILL_COOLDOWN_TICKS + 60;
 
@@ -1198,14 +1370,21 @@ namespace FSO.Server.Servers.Lot.Domain
                 if (activeLeader != 0)
                 {
                     _humanRecentObjectsUntilTick[activeLeader] = protectUntil;
+                    string activeNorm = NpcAutonomyBrain.NormalizeInteractionName(human.Thread.ActiveAction?.Name);
+                    bool ignoreForMirror = NpcAutonomyBrain.IsLeisureReadingInteraction(activeNorm)
+                        || NpcAutonomyBrain.IsPassiveDecorInteraction(activeNorm)
+                        || NpcAutonomyBrain.ScoreBotStationCleanupInteraction(human.Thread.ActiveAction?.Name) > 0;
                     var activeEnt = lot.GetObjectById(activeLeader);
                     var activeCat = _brain.ClassifyCoopStation(activeEnt);
                     if (activeCat != CoopStationCategory.None)
                     {
-                        _humanActiveStationGuid = (activeEnt.MasterDefinition ?? activeEnt.Object?.OBJ)?.GUID ?? 0;
-                        _humanActiveStationCategory = activeCat;
                         _humanOwnedStationLeaders.Add(activeLeader);
                         _botOwnedStationLeaders.Remove(activeLeader);
+                        if (!ignoreForMirror)
+                        {
+                            _humanActiveStationGuid = (activeEnt.MasterDefinition ?? activeEnt.Object?.OBJ)?.GUID ?? 0;
+                            _humanActiveStationCategory = activeCat;
+                        }
                     }
                 }
 
@@ -1218,13 +1397,17 @@ namespace FSO.Server.Servers.Lot.Domain
                     if (qLeader != 0)
                     {
                         _humanRecentObjectsUntilTick[qLeader] = protectUntil;
+                        string qNorm = NpcAutonomyBrain.NormalizeInteractionName(q.Name);
+                        bool ignoreQForMirror = NpcAutonomyBrain.IsLeisureReadingInteraction(qNorm)
+                            || NpcAutonomyBrain.IsPassiveDecorInteraction(qNorm)
+                            || NpcAutonomyBrain.ScoreBotStationCleanupInteraction(q.Name) > 0;
                         var qEnt = lot.GetObjectById(qLeader);
                         var qCat = _brain.ClassifyCoopStation(qEnt);
                         if (qCat != CoopStationCategory.None)
                         {
                             _humanOwnedStationLeaders.Add(qLeader);
                             _botOwnedStationLeaders.Remove(qLeader);
-                            if (_humanActiveStationCategory == CoopStationCategory.None)
+                            if (!ignoreQForMirror && _humanActiveStationCategory == CoopStationCategory.None)
                             {
                                 _humanActiveStationGuid = (qEnt.MasterDefinition ?? qEnt.Object?.OBJ)?.GUID ?? 0;
                                 _humanActiveStationCategory = qCat;
@@ -1323,6 +1506,348 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             return counts;
+        }
+
+        private (List<(short tileX, short tileY, sbyte level, ushort roomId)> positions, Dictionary<ushort, int> roomOcc, Dictionary<string, int> activityCounts) CollectNpcSpatialAndActivityContext(VM lot, uint excludeNpcId)
+        {
+            var positions = new List<(short tileX, short tileY, sbyte level, ushort roomId)>(_activeNpcs.Count);
+            var roomOcc = new Dictionary<ushort, int>();
+            var activityCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            foreach (var rec in _activeNpcs.Values)
+            {
+                if (rec.AvatarId == excludeNpcId || rec.LeaveRequested)
+                    continue;
+                var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                if (ava == null || ava.Dead || ava.KillTimeout != -1 || ava.Position == LotTilePos.OUT_OF_WORLD)
+                    continue;
+
+                ushort roomId = lot.Context.GetObjectRoom(ava);
+                positions.Add((ava.Position.TileX, ava.Position.TileY, ava.Position.Level, roomId));
+                roomOcc[roomId] = roomOcc.TryGetValue(roomId, out int rc) ? rc + 1 : 1;
+
+                var active = ava.Thread?.ActiveAction;
+                if (active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle && active.Callee != null)
+                {
+                    string norm = NpcAutonomyBrain.NormalizeInteractionName(active.Name);
+                    string key = NpcAutonomyBrain.ClassifyActivityKey(active.Callee, norm);
+                    if (!string.IsNullOrEmpty(key) && !NpcAutonomyBrain.IsVitalActivityKey(key))
+                        activityCounts[key] = activityCounts.TryGetValue(key, out int ac) ? ac + 1 : 1;
+                }
+                else if (rec.PendingTargetLeaderObjId != 0 && _simTicksElapsed < rec.PendingTargetUntilSimTick)
+                {
+                    var pendingObj = lot.GetObjectById(rec.PendingTargetLeaderObjId);
+                    if (pendingObj != null && !pendingObj.Dead)
+                    {
+                        string key = NpcAutonomyBrain.ClassifyActivityKey(pendingObj, string.Empty);
+                        if (!string.IsNullOrEmpty(key) && !NpcAutonomyBrain.IsVitalActivityKey(key))
+                            activityCounts[key] = activityCounts.TryGetValue(key, out int ac) ? ac + 1 : 1;
+                    }
+                }
+            }
+
+            return (positions, roomOcc, activityCounts);
+        }
+
+        private static (int freeToilets, int freeFridges) CountFreeToiletsAndFridges(
+            VM lot,
+            Dictionary<short, int> npcObjUsageCounts,
+            HashSet<short> protectedHumanObjIds)
+        {
+            int freeToilets = 0;
+            int freeFridges = 0;
+            if (lot?.Entities == null) return (0, 0);
+
+            var seenLeaders = new HashSet<short>();
+            foreach (var ent in lot.Entities)
+            {
+                if (ent is not VMGameObject || ent.Dead || ent.Position == LotTilePos.OUT_OF_WORLD)
+                    continue;
+                var leader = ent.MultitileGroup?.GetInteractionGroupLeader(ent) ?? ent;
+                if (leader == null || leader.Dead || leader is VMAvatar || !seenLeaders.Add(leader.ObjectID))
+                    continue;
+                if (leader is VMGameObject go && go.Disabled > 0)
+                    continue;
+                if (IsObjectBroken(leader))
+                    continue;
+                if (leader.GetFlag(VMEntityFlags.Occupied))
+                    continue;
+                if (protectedHumanObjIds != null && protectedHumanObjIds.Contains(leader.ObjectID))
+                    continue;
+                if (npcObjUsageCounts != null && npcObjUsageCounts.TryGetValue(leader.ObjectID, out int cnt) && cnt > 0)
+                    continue;
+
+                if (NpcAutonomyBrain.IsToiletObject(leader))
+                    freeToilets++;
+                else if (NpcAutonomyBrain.IsFridgeObject(leader))
+                    freeFridges++;
+            }
+
+            return (freeToilets, freeFridges);
+        }
+
+        private bool TryDispatchSocialSupport(VM lot, List<VMAvatar> activeHumans, long nowTs)
+        {
+            if (activeHumans == null || activeHumans.Count == 0 || _activeNpcs.Count == 0)
+                return false;
+
+            for (int h = 0; h < activeHumans.Count; h++)
+            {
+                var human = activeHumans[h];
+                bool humanCanReceive = NpcAutonomyBrain.CanReceiveSocialSupport(human, _isJobLot);
+                short social = human?.GetMotiveData(VMMotive.Social) ?? 100;
+
+                // Branch A: Continue or cleanly end an active greening session with the SAME NPC.
+                if (human != null && _socialSupport.TryGetActiveSession(
+                    human.PersistID,
+                    out uint sessionNpcId,
+                    out bool actionInFlight,
+                    out long nextRoundTick,
+                    out int roundsDispatched,
+                    out long sessionStartTick))
+                {
+                    if (!humanCanReceive
+                        || social >= SocialSupportPlanner.STOP_SOCIAL_THRESHOLD
+                        || roundsDispatched >= SocialSupportPlanner.SESSION_MAX_ROUNDS
+                        || (_simTicksElapsed - sessionStartTick) >= SocialSupportPlanner.SESSION_MAX_DURATION_TICKS)
+                    {
+                        _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                        continue;
+                    }
+
+                    if (!_activeNpcs.TryGetValue(sessionNpcId, out var sRec)
+                        || sRec.LeaveRequested
+                        || sRec.PendingFoodReadyAnnouncement
+                        || _coopCoordinator.IsCoopBot(sessionNpcId))
+                    {
+                        _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                        continue;
+                    }
+
+                    var sAva = lot.GetAvatarByPersist(sessionNpcId);
+                    if (sAva == null || sAva.Dead || sAva.KillTimeout != -1 || sAva.Thread == null
+                        || sAva.Position == LotTilePos.OUT_OF_WORLD
+                        || sAva.Position.Level != human.Position.Level)
+                    {
+                        _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                        continue;
+                    }
+
+                    int sdx = sAva.Position.TileX - human.Position.TileX;
+                    int sdy = sAva.Position.TileY - human.Position.TileY;
+                    float sDistSq = sdx * sdx + sdy * sdy;
+                    if (sDistSq > SocialSupportPlanner.SESSION_MAX_DISTANCE_SQ
+                        || SocialSupportPlanner.HasCriticalNpcNeed(sAva))
+                    {
+                        _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                        continue;
+                    }
+
+                    // Current round is still running or waiting through the short inter-round pause.
+                    if (actionInFlight || _simTicksElapsed < nextRoundTick)
+                        continue;
+
+                    if (!NpcAutonomyBrain.IsAvatarIdle(sAva)
+                        || sAva.GetPersonData(VMPersonDataVariable.Posture) != 0
+                        || sAva.Container != null)
+                    {
+                        _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                        continue;
+                    }
+
+                    short sStrNpcToHuman = NpcAutonomyBrain.GetShortTermRelationship(sAva, human);
+                    short sStrHumanToNpc = NpcAutonomyBrain.GetShortTermRelationship(human, sAva);
+                    if (sStrNpcToHuman < 0 || sStrHumanToNpc < 0)
+                    {
+                        _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                        continue;
+                    }
+
+                    var contEmitter = new SocialSupportPlanner.EmitterCandidate(
+                        sessionNpcId,
+                        sRec.IsLotResident,
+                        sStrNpcToHuman,
+                        sAva.GetPersonData(VMPersonDataVariable.CreativitySkill),
+                        sDistSq);
+
+                    if (TrySendSocialSupportRound(
+                        lot,
+                        human,
+                        social,
+                        contEmitter,
+                        sAva,
+                        sRec,
+                        roundsDispatched + 1,
+                        nowTs))
+                    {
+                        return true;
+                    }
+
+                    _socialSupport.EndSession(human.PersistID, _simTicksElapsed, nowTs);
+                    continue;
+                }
+
+                // Branch B: Start a new greening session when Social <= 10 (hysteresis up to 90).
+                if (!humanCanReceive)
+                    continue;
+                if (!_socialSupport.UpdateAndCheckNeedsSupport(human.PersistID, social))
+                    continue;
+                if (!_socialSupport.IsHumanCooldownReady(human.PersistID, social, _simTicksElapsed, nowTs))
+                    continue;
+
+                var hPos = human.Position;
+                var candidates = new List<SocialSupportPlanner.EmitterCandidate>();
+                foreach (var rec in _activeNpcs.Values)
+                {
+                    if (rec.LeaveRequested || rec.PendingFoodReadyAnnouncement)
+                        continue;
+                    if (_coopCoordinator.IsCoopBot(rec.AvatarId))
+                        continue;
+                    if (_socialSupport.IsNpcInActiveSession(rec.AvatarId))
+                        continue;
+                    if (!_socialSupport.IsNpcEligibleByCooldown(rec.AvatarId, _simTicksElapsed))
+                        continue;
+
+                    var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                    if (ava == null || ava.Dead || ava.KillTimeout != -1 || ava.Thread == null)
+                        continue;
+                    if (!NpcAutonomyBrain.IsAvatarIdle(ava))
+                        continue;
+                    if (ava.GetPersonData(VMPersonDataVariable.Posture) != 0 || ava.Container != null)
+                        continue;
+                    if (ava.Position == LotTilePos.OUT_OF_WORLD || ava.Position.Level != hPos.Level)
+                        continue;
+                    if (NpcAutonomyBrain.HasUrgentNeed(ava))
+                        continue;
+
+                    int dx = ava.Position.TileX - hPos.TileX;
+                    int dy = ava.Position.TileY - hPos.TileY;
+                    float distSq = dx * dx + dy * dy;
+                    if (distSq > SocialSupportPlanner.MAX_DISTANCE_SQ)
+                        continue;
+
+                    short strNpcToHuman = NpcAutonomyBrain.GetShortTermRelationship(ava, human);
+                    short strHumanToNpc = NpcAutonomyBrain.GetShortTermRelationship(human, ava);
+                    if (strNpcToHuman < 0 || strHumanToNpc < 0)
+                        continue;
+
+                    short creativity = ava.GetPersonData(VMPersonDataVariable.CreativitySkill);
+                    candidates.Add(new SocialSupportPlanner.EmitterCandidate(rec.AvatarId, rec.IsLotResident, strNpcToHuman, creativity, distSq));
+                }
+
+                var ranked = SocialSupportPlanner.RankEmitters(candidates);
+                if (ranked.Count == 0)
+                    continue;
+
+                for (int r = 0; r < ranked.Count; r++)
+                {
+                    var emitter = ranked[r];
+                    var emitterAva = lot.GetAvatarByPersist(emitter.NpcId);
+                    if (emitterAva?.Thread == null || !_activeNpcs.TryGetValue(emitter.NpcId, out var emitterRec))
+                        continue;
+
+                    if (TrySendSocialSupportRound(
+                        lot,
+                        human,
+                        social,
+                        emitter,
+                        emitterAva,
+                        emitterRec,
+                        roundNumber: 1,
+                        nowTs))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private bool TrySendSocialSupportRound(
+            VM lot,
+            VMAvatar human,
+            short social,
+            SocialSupportPlanner.EmitterCandidate emitter,
+            VMAvatar emitterAva,
+            ActiveNpcRecord emitterRec,
+            int roundNumber,
+            long nowTs)
+        {
+            bool humanTrainingSkill = false;
+            var hActive = human.Thread?.ActiveAction;
+            if (hActive?.Callee != null)
+            {
+                string hNorm = NpcAutonomyBrain.NormalizeInteractionName(hActive.Name);
+                var hDef = hActive.Callee.MasterDefinition ?? hActive.Callee.Object?.OBJ;
+                humanTrainingSkill = !NpcAutonomyBrain.IsLeisureReadingInteraction(hNorm)
+                    && ((hDef != null && hDef.RatingSkillFlags != 0)
+                        || _brain.ClassifyCoopStation(hActive.Callee) != CoopStationCategory.None);
+            }
+
+            var availableByTta = new Dictionary<ushort, VMPieMenuInteraction>();
+            ulong savedSeed = lot.Context.RandomSeed;
+            var savedTemp = emitterAva.Thread.TempRegisters;
+            var savedTempXL = emitterAva.Thread.TempXL;
+            short savedHide = emitterAva.ObjectData[(int)VMStackObjectVariable.HideInteraction];
+            try
+            {
+                emitterAva.ObjectData[(int)VMStackObjectVariable.HideInteraction] = 0;
+                var menu = human.GetPieMenu(lot, emitterAva, false, false);
+                if (menu != null)
+                {
+                    for (int m = 0; m < menu.Count; m++)
+                    {
+                        var item = menu[m];
+                        if (item == null || item.IsTooltip || item.Entry == null) continue;
+                        if ((item.Entry.Flags & TTABFlags.Debug) != 0) continue;
+                        ushort ttaId = (ushort)item.Entry.TTAIndex;
+                        if (!SocialSupportPlanner.IsWhitelistedSocialSupportTta(ttaId))
+                            continue;
+                        if (!availableByTta.ContainsKey(ttaId))
+                            availableByTta[ttaId] = item;
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                lot.Context.RandomSeed = savedSeed;
+                emitterAva.Thread.TempRegisters = savedTemp;
+                emitterAva.Thread.TempXL = savedTempXL;
+                emitterAva.ObjectData[(int)VMStackObjectVariable.HideInteraction] = savedHide;
+            }
+
+            if (availableByTta.Count == 0)
+                return false;
+
+            ushort chosenTta = _socialSupport.ChooseSupportTta(
+                emitter, humanTrainingSkill, availableByTta.Keys.ToList(), human.PersistID, _rng.NextDouble());
+            if (chosenTta == 0 || !availableByTta.TryGetValue(chosenTta, out var chosenItem))
+                return false;
+
+            _socialSupport.RecordDispatch(human.PersistID, emitter.NpcId, chosenTta, _simTicksElapsed, nowTs);
+            emitterRec.IdleSinceSimTick = -1;
+            emitterRec.LastDecisionSimTick = _simTicksElapsed;
+            emitterRec.NextDecisionSimTick = _simTicksElapsed + 180;
+            _lastBrainEvalTimestamp = nowTs;
+
+            lot.ForwardCommand(new VMNetInteractionCmd
+            {
+                ActorUID = emitter.NpcId,
+                CalleeID = human.ObjectID,
+                Interaction = chosenItem.ID,
+                Param0 = chosenItem.Param0,
+                Global = chosenItem.Global,
+            });
+            LOG.Info("SocialSupport: NPC '{0}' (id={1}, res={2}, crea={3}, str={4}) -> '{5}' (id={6}, social={7}) round={8}/{9} TTA={10} ('{11}').",
+                emitterAva.Name, emitter.NpcId, emitter.IsLotResident, emitter.Creativity, emitter.Str,
+                human.Name, human.PersistID, social, roundNumber, SocialSupportPlanner.SESSION_MAX_ROUNDS,
+                chosenTta, chosenItem.Name ?? "?");
+            return true;
         }
 
         private HashSet<uint> CollectActiveHumanIds(VM lot)
@@ -1624,6 +2149,7 @@ namespace FSO.Server.Servers.Lot.Domain
                                 LastDecisionSimTick = _simTicksElapsed,
                                 IdleSinceSimTick = _simTicksElapsed,
                                 NextDecisionSimTick = _simTicksElapsed + _rng.Next(45, 120),
+                                NextReactiveSimTick = _simTicksElapsed + (chosenId % REACTIVE_INTERVAL_TICKS),
                                 GraceUntilSimTick = _simTicksElapsed + JOIN_GRACE_TICKS,
                                 LeaveRequested = false,
                                 IsLotResident = true,
@@ -1816,6 +2342,7 @@ namespace FSO.Server.Servers.Lot.Domain
                                 LastDecisionSimTick = _simTicksElapsed,
                                 IdleSinceSimTick = _simTicksElapsed,
                                 NextDecisionSimTick = _simTicksElapsed + _rng.Next(60, 150),
+                                NextReactiveSimTick = _simTicksElapsed + (chosenId % REACTIVE_INTERVAL_TICKS),
                                 GraceUntilSimTick = _simTicksElapsed + JOIN_GRACE_TICKS,
                                 LeaveRequested = false,
                             };
@@ -1923,6 +2450,7 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             _activeNpcs.Remove(pid);
             lock (_residentOutfitSnapshots) _residentOutfitSnapshots.Remove(pid);
+            _socialSupport.ClearForNpc(pid);
             _brain.ClearForNpc(pid);
         }
 
@@ -2015,6 +2543,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _pendingFreeWillLeaderId = 0;
             _pendingFreeWillUntilSimTick = 0;
             _activeFreeWillActionUid = 0;
+            _activeFreeWillLeaderId = 0;
             _activeFreeWillStartedSimTick = 0;
             _lastFreeWillCancelCheckSimTick = 0;
             _lastPlayerFreeWillDecisionSimTick = _simTicksElapsed;
@@ -2037,6 +2566,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _waveOffset = 0;
             _nextWaveChangeSimTick = _simTicksElapsed + WAVE_CHANGE_MIN_TICKS;
             _lastObservedDensity = GetCurrentDensity();
+            _socialSupport.ClearAll();
             _brain.ClearAll();
             _nextResidentSpawnSimTick = _simTicksElapsed + RESIDENT_FIRST_SPAWN_DELAY_TICKS;
             _nextSpawnSimTick = _simTicksElapsed + FIRST_SPAWN_DELAY_TICKS;
@@ -2084,6 +2614,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _pendingFreeWillLeaderId = 0;
             _pendingFreeWillUntilSimTick = 0;
             _activeFreeWillActionUid = 0;
+            _activeFreeWillLeaderId = 0;
             _activeFreeWillStartedSimTick = 0;
             _lastFreeWillCancelCheckSimTick = 0;
             _loggedQuietHours = false;
@@ -2103,6 +2634,7 @@ namespace FSO.Server.Servers.Lot.Domain
             _waveOffset = 0;
             _nextWaveChangeSimTick = _simTicksElapsed + WAVE_CHANGE_MIN_TICKS;
             _lastObservedDensity = GetCurrentDensity();
+            _socialSupport.ClearAll();
             _brain.ClearAll();
 
             // Clean up any active native TSO service NPCs (PersistID == 0) before SaveRing().
@@ -2433,7 +2965,7 @@ namespace FSO.Server.Servers.Lot.Domain
             actionToCancel = null;
             if (ava == null || ava.Dead || ava.KillTimeout != -1 || ava.Thread == null)
                 return false;
-            if (ava.GetMotiveData(VMMotive.SleepState) > 0)
+            if (ava.GetMotiveData(VMMotive.SleepState) != 0)
                 return false;
             if (ava.Thread.EODConnection != null || ava.Thread.BlockingState != null)
                 return false;
@@ -2501,8 +3033,11 @@ namespace FSO.Server.Servers.Lot.Domain
                 return;
             _askFoodCooldownUntilTick[targetResidentUid] = _simTicksElapsed + ASK_FOOD_COOLDOWN_TICKS;
 
+            if (_socialSupport.IsNpcInActiveSession(targetResidentUid))
+                _socialSupport.AbortSessionForNpc(targetResidentUid, _simTicksElapsed, Stopwatch.GetTimestamp());
+
             // Case 1: Sleeping, already cooking, or busy with a non-interruptible activity.
-            if (resident.GetMotiveData(VMMotive.SleepState) > 0)
+            if (resident.GetMotiveData(VMMotive.SleepState) != 0)
             {
                 SendNpcChatBubble(lot, targetResidentUid, "Ahora estoy durmiendo, luego te preparo algo.");
                 LOG.Info("Resident NPC '{0}' (id={1}) AskForFood: sleeping.", resident.Name, targetResidentUid);
@@ -3278,6 +3813,9 @@ namespace FSO.Server.Servers.Lot.Domain
 
         private void CancelCasualActionForCoopBot(VM lot, uint botId)
         {
+            if (_socialSupport.IsNpcInActiveSession(botId))
+                _socialSupport.AbortSessionForNpc(botId, _simTicksElapsed, Stopwatch.GetTimestamp());
+
             var ava = lot?.GetAvatarByPersist(botId);
             if (ava?.Thread == null) return;
             var active = ava.Thread.ActiveAction;
@@ -3424,6 +3962,7 @@ namespace FSO.Server.Servers.Lot.Domain
                                 LastDecisionSimTick = _simTicksElapsed,
                                 IdleSinceSimTick = _simTicksElapsed,
                                 NextDecisionSimTick = _simTicksElapsed + 60,
+                                NextReactiveSimTick = _simTicksElapsed + (chosenId % REACTIVE_INTERVAL_TICKS),
                                 GraceUntilSimTick = _simTicksElapsed + JOIN_GRACE_TICKS,
                                 LeaveRequested = false,
                                 IsTemporaryCoopBot = true,
@@ -3614,6 +4153,9 @@ namespace FSO.Server.Servers.Lot.Domain
             VMEntity targetObj,
             VMPieMenuInteraction item)
         {
+            if (_socialSupport.IsNpcInActiveSession(resident.PersistID))
+                _socialSupport.AbortSessionForNpc(resident.PersistID, _simTicksElapsed, Stopwatch.GetTimestamp());
+
             rec.IdleSinceSimTick = -1;
             rec.NextDecisionSimTick = _simTicksElapsed + 300;
             rec.PendingTargetLeaderObjId = targetObj.ObjectID;

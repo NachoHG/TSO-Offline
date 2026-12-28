@@ -21,7 +21,10 @@ namespace FSO.Server.Servers.Lot.Domain
     {
         Sociable,
         Curious,
-        Relaxed
+        Relaxed,
+        Artistic,
+        Handy,
+        Active
     }
 
     internal enum NpcActivityDurationKind
@@ -67,6 +70,12 @@ namespace FSO.Server.Servers.Lot.Domain
         public bool SuppressCoopMirroring;
         public HashSet<short> ProtectedHumanLeaderObjIds;
         public Dictionary<short, int> NpcObjectUsageCounts;
+        public List<(short tileX, short tileY, sbyte level, ushort roomId)> ActiveNpcPositions;
+        public Dictionary<ushort, int> RoomNpcOccupancy;
+        public Dictionary<string, int> ActiveNpcActivityCounts;
+        public int FreeToiletCount = -1;
+        public int FreeFridgeCount = -1;
+        public bool HasHumanOnLot;
         public HashSet<uint> LeavingNpcIds;
         public Func<uint, bool> IsNpcFunc;
     }
@@ -81,7 +90,12 @@ namespace FSO.Server.Servers.Lot.Domain
         private const int MAX_NON_AUTO_CANDIDATES = 40;
         private const int SOCIAL_ACCEPT_DELAY_TICKS = 25;
         private const int OBJECT_COOLDOWN_TICKS = 30 * 120;
+        private const int ROUTE_FAIL_COOLDOWN_TICKS = 900;
         private const int RECENT_OBJECT_HISTORY_SIZE = 5;
+        private const int RECENT_ACTIVITY_HISTORY_SIZE = 5;
+        private const int RECENT_LOT_ACTIVITY_HISTORY_SIZE = 8;
+        private const int DOOR_DISPATCH_WINDOW_TICKS = 30;
+        private const int DOOR_DISPATCH_MAX_PER_WINDOW = 2;
         private const int MAX_NPCS_PER_JOINABLE_OBJECT = 2;
         private const int STUCK_COOLDOWN_TICKS = 30 * 300;
         private const int STUCK_TIMEOUT_TICKS = 30 * 180;
@@ -206,16 +220,22 @@ namespace FSO.Server.Servers.Lot.Domain
             { 0x2355AF84, CoopStationCategory.Pinata },
         };
 
+        private static readonly ConcurrentDictionary<uint, string> _searchTextByGuid = new();
         private readonly ConcurrentDictionary<uint, bool> _blockedGuidCache = new();
+        private readonly ConcurrentDictionary<uint, CoopStationCategory> _stationCatByGuid = new();
         private readonly Random _rng = new();
         private readonly Dictionary<(uint npcId, short objId), long> _objectCooldownUntilTick = new();
         private readonly Dictionary<uint, LinkedList<short>> _recentObjects = new();
+        private readonly Dictionary<uint, LinkedList<string>> _recentActivityKeys = new();
+        private readonly LinkedList<string> _recentLotActivities = new();
+        private readonly Dictionary<ushort, Queue<long>> _roomDispatchTicks = new();
         private readonly Dictionary<uint, long> _socialInitCooldownUntilTick = new();
         private readonly Dictionary<(uint npcId, uint targetId), long> _socialPairCooldownUntilTick = new();
         private readonly Dictionary<(uint npcId, ushort actionUid), long> _pendingSocialSeenTick = new();
         private readonly HashSet<(uint npcId, ushort actionUid)> _respondedSocials = new();
         private readonly Dictionary<uint, (ushort uid, long startTick, long startRealTs, long naturalDurationTicks, NpcActivityDurationKind durationKind)> _activeActionTracker = new();
 
+        private int _nonAutoFurnitureCursor;
         private bool _hasInitiatedHumanSocial;
         private long _lastHumanSocialInitTick;
         private long _lastHumanSocialInitRealTs;
@@ -224,16 +244,24 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             if (npc == null) return NpcPersonalityTrait.Sociable;
 
-            short logic = npc.GetPersonData(VMPersonDataVariable.LogicSkill);
-            short mechanical = npc.GetPersonData(VMPersonDataVariable.MechanicalSkill);
             short creativity = npc.GetPersonData(VMPersonDataVariable.CreativitySkill);
+            short mechanical = npc.GetPersonData(VMPersonDataVariable.MechanicalSkill);
+            short body = npc.GetPersonData(VMPersonDataVariable.BodySkill);
+            short logic = npc.GetPersonData(VMPersonDataVariable.LogicSkill);
             short charisma = npc.GetPersonData(VMPersonDataVariable.CharismaSkill);
+            short cooking = npc.GetPersonData(VMPersonDataVariable.CookingSkill);
 
-            if (Math.Max(logic, mechanical) >= 320) return NpcPersonalityTrait.Curious;
-            if (creativity >= 350) return NpcPersonalityTrait.Relaxed;
-            if (charisma >= 250) return NpcPersonalityTrait.Sociable;
+            short best = creativity;
+            NpcPersonalityTrait bestTrait = NpcPersonalityTrait.Artistic;
+            if (mechanical > best) { best = mechanical; bestTrait = NpcPersonalityTrait.Handy; }
+            if (body > best) { best = body; bestTrait = NpcPersonalityTrait.Active; }
+            if (logic > best) { best = logic; bestTrait = NpcPersonalityTrait.Curious; }
+            if (charisma > best) { best = charisma; bestTrait = NpcPersonalityTrait.Sociable; }
+            if (cooking > best) { best = cooking; bestTrait = NpcPersonalityTrait.Relaxed; }
 
-            return (NpcPersonalityTrait)(npc.PersistID % 3);
+            if (best >= 250) return bestTrait;
+
+            return (NpcPersonalityTrait)(npc.PersistID % 6);
         }
 
         public static (int minTicks, int maxTicks) GetIdleDwellRangeTicks(NpcPersonalityTrait trait)
@@ -242,6 +270,9 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 NpcPersonalityTrait.Relaxed => (210, 450),  // 7-15s at 1x
                 NpcPersonalityTrait.Curious => (135, 300),  // 4.5-10s at 1x
+                NpcPersonalityTrait.Active => (120, 270),   // 4-9s at 1x
+                NpcPersonalityTrait.Artistic => (165, 360), // 5.5-12s at 1x
+                NpcPersonalityTrait.Handy => (150, 330),    // 5-11s at 1x
                 _ => (150, 330),                            // 5-11s at 1x (Sociable)
             };
         }
@@ -250,6 +281,7 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             _activeActionTracker.Remove(npcId);
             _recentObjects.Remove(npcId);
+            _recentActivityKeys.Remove(npcId);
             _socialInitCooldownUntilTick.Remove(npcId);
 
             foreach (var key in _objectCooldownUntilTick.Keys.Where(k => k.npcId == npcId).ToList())
@@ -268,11 +300,15 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             _objectCooldownUntilTick.Clear();
             _recentObjects.Clear();
+            _recentActivityKeys.Clear();
+            _recentLotActivities.Clear();
+            _roomDispatchTicks.Clear();
             _socialInitCooldownUntilTick.Clear();
             _socialPairCooldownUntilTick.Clear();
             _pendingSocialSeenTick.Clear();
             _respondedSocials.Clear();
             _activeActionTracker.Clear();
+            _nonAutoFurnitureCursor = 0;
             _hasInitiatedHumanSocial = false;
             _lastHumanSocialInitTick = 0;
             _lastHumanSocialInitRealTs = 0;
@@ -303,6 +339,11 @@ namespace FSO.Server.Servers.Lot.Domain
                 NpcActivityDurationKind.Skill => (NATURAL_SKILL_MIN_TICKS, NATURAL_SKILL_MAX_TICKS),
                 _ => (0, 0),
             };
+        }
+
+        internal static bool IsLeisureReadingInteraction(string normName)
+        {
+            return !string.IsNullOrEmpty(normName) && normName.Contains("read") && !normName.Contains("study");
         }
 
         internal static bool ShouldEndNaturalActivity(
@@ -339,11 +380,18 @@ namespace FSO.Server.Servers.Lot.Domain
                 return NpcActivityDurationKind.None;
             if (active.InteractionResult == 0)
                 return NpcActivityDurationKind.None;
-            if (npc.GetMotiveData(VMMotive.SleepState) > 0)
+            if (npc.GetMotiveData(VMMotive.SleepState) != 0)
                 return NpcActivityDurationKind.None;
 
             var callee = active.Callee;
             string norm = NormalizeInteractionName(active.Name);
+
+            // Check leisure reading and study BEFORE food/cooking terms so "Study Cooking" is classified as Skill
+            // rather than falling through to None via norm.Contains("cook").
+            if (IsLeisureReadingInteraction(norm))
+                return NpcActivityDurationKind.Leisure;
+            if (norm.Contains("study"))
+                return NpcActivityDurationKind.Skill;
 
             if (callee != null)
             {
@@ -510,7 +558,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             // Never watchdog-cancel an NPC who is peacefully sleeping (e.g. a resident in their own bed).
-            if (npc.GetMotiveData(VMMotive.SleepState) > 0)
+            if (npc.GetMotiveData(VMMotive.SleepState) != 0)
             {
                 _activeActionTracker.Remove(npcId);
                 return;
@@ -557,7 +605,10 @@ namespace FSO.Server.Servers.Lot.Domain
                 && tracked.naturalDurationTicks > 0)
             {
                 bool isMirroringHuman = false;
-                if (active.Callee != null && humanActiveStationCategory != CoopStationCategory.None)
+                if (tracked.durationKind == NpcActivityDurationKind.Skill
+                    && !IsLeisureReadingInteraction(NormalizeInteractionName(active.Name))
+                    && active.Callee != null
+                    && humanActiveStationCategory != CoopStationCategory.None)
                 {
                     var activeStationCat = ClassifyCoopStation(active.Callee);
                     uint activeGuid = (active.Callee.MasterDefinition ?? active.Callee.Object?.OBJ)?.GUID ?? 0;
@@ -686,7 +737,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 npc.ObjectData[(int)VMStackObjectVariable.HideInteraction] = savedHide;
             }
 
-            var gotoCmd = ChooseWanderGoto(vm, npc);
+            var gotoCmd = ChooseWanderGoto(vm, npc, ctx);
             string errSuffix = evalError != null ? $", evalErr='{evalError}'" : "";
             if (gotoCmd != null)
             {
@@ -709,7 +760,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 return null;
             if (human.Thread.EODConnection != null || human.Thread.BlockingState != null)
                 return null;
-            if (HasPendingIncomingSocial(human) || human.GetMotiveData(VMMotive.SleepState) > 0)
+            if (HasPendingIncomingSocial(human) || human.GetMotiveData(VMMotive.SleepState) != 0)
                 return null;
 
             NpcPersonalityTrait trait = GetTrait(human);
@@ -758,7 +809,10 @@ namespace FSO.Server.Servers.Lot.Domain
             chance *= trait switch
             {
                 NpcPersonalityTrait.Sociable => 1.45f,
+                NpcPersonalityTrait.Active => 1.10f,
                 NpcPersonalityTrait.Relaxed => 1.00f,
+                NpcPersonalityTrait.Artistic => 0.95f,
+                NpcPersonalityTrait.Handy => 0.85f,
                 NpcPersonalityTrait.Curious => 0.90f,
                 _ => 1.0f,
             };
@@ -768,7 +822,7 @@ namespace FSO.Server.Servers.Lot.Domain
             return _rng.NextDouble() < chance;
         }
 
-        private static bool HasUrgentNeed(VMAvatar npc)
+        internal static bool HasUrgentNeed(VMAvatar npc)
         {
             return npc.GetMotiveData(VMMotive.Energy) < -20
                 || npc.GetMotiveData(VMMotive.Bladder) < -25
@@ -834,7 +888,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 if (distSq > SOCIAL_MAX_DISTANCE_SQ)
                     continue;
 
-                if (target.GetMotiveData(VMMotive.SleepState) > 0)
+                if (target.GetMotiveData(VMMotive.SleepState) != 0)
                     continue;
                 if (target.Thread == null || target.Thread.EODConnection != null || target.Thread.BlockingState != null)
                     continue;
@@ -1037,8 +1091,24 @@ namespace FSO.Server.Servers.Lot.Domain
             }
 
             var processed = new HashSet<short>();
-            var activeActions = new List<(VMPieMenuInteraction interaction, bool isShowerOrTub)>();
-            var passiveActions = new List<(VMPieMenuInteraction interaction, bool isShowerOrTub)>();
+            var pass1Seen = new HashSet<short>();
+            var activeActions = new List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)>();
+            var passiveActions = new List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)>();
+            bool isUrgentVitalActor = HasUrgentNeed(npc);
+            bool anyPass1HelpsWorstNeed = false;
+            short pBladder = npc.GetMotiveData(VMMotive.Bladder);
+            short pHunger = npc.GetMotiveData(VMMotive.Hunger);
+            short pEnergy = npc.GetMotiveData(VMMotive.Energy);
+            short pHygiene = npc.GetMotiveData(VMMotive.Hygiene);
+            VMMotive? worstUrgentMotive = null;
+            if (isPlayerFreeWill || isLotResident)
+            {
+                int worstVal = -20;
+                if (pBladder < worstVal) { worstVal = pBladder; worstUrgentMotive = VMMotive.Bladder; }
+                if (pHunger < worstVal) { worstVal = pHunger; worstUrgentMotive = VMMotive.Hunger; }
+                if (pEnergy < worstVal) { worstVal = pEnergy; worstUrgentMotive = VMMotive.Energy; }
+                if (pHygiene < worstVal) { worstVal = pHygiene; worstUrgentMotive = VMMotive.Hygiene; }
+            }
 
             var withAutonomy = vm.Context.ObjectQueries.WithAutonomy;
             if (withAutonomy != null && withAutonomy.Count > 0)
@@ -1057,7 +1127,7 @@ namespace FSO.Server.Servers.Lot.Domain
                     if (obj == null || obj.Dead || obj is VMAvatar)
                         continue;
 
-                    if (!processed.Add(obj.ObjectID))
+                    if (!pass1Seen.Add(obj.ObjectID))
                         continue;
 
                     if (obj is VMGameObject go && go.Disabled > 0)
@@ -1101,6 +1171,21 @@ namespace FSO.Server.Servers.Lot.Domain
 
                     int npcUsageCount = (npcUsageCounts != null && npcUsageCounts.TryGetValue(obj.ObjectID, out int cnt)) ? cnt : 0;
                     bool isShowerOrTub = IsShowerOrBathtub(obj);
+                    bool isToilet = IsToiletObject(obj);
+                    bool isFridge = IsFridgeObject(obj);
+                    bool isDisputed = isToilet || isShowerOrTub || isFridge;
+
+                    if (isDisputed && npcUsageCount >= 1)
+                        continue;
+
+                    if (ShouldYieldSoleResourceToHuman(
+                        isPlayerFreeWill, isToilet, isFridge,
+                        ctx.FreeToiletCount, ctx.FreeFridgeCount,
+                        pBladder, pHunger, ctx.HasHumanOnLot))
+                    {
+                        continue;
+                    }
+
                     if (isShowerOrTub)
                     {
                         if (isVisitorOnResidential)
@@ -1128,14 +1213,21 @@ namespace FSO.Server.Servers.Lot.Domain
                         Math.Pow(pos1.y - pos2.y, 2) +
                         Math.Pow((pos1.Level - pos2.Level) * 320, 2.0)) / 16.0f;
                     bool inUse = obj.GetFlag(VMEntityFlags.Occupied);
+                    if (isDisputed && inUse)
+                        continue;
+
                     float recencyMul = GetRecencyPenaltyMultiplier(npc.PersistID, obj.ObjectID);
+                    float crowdMul = isPlayerFreeWill ? 1.0f : ComputeProximityCrowdMultiplier(CountNearbyNpcs(ctx, pos2), isUrgentVitalActor);
+                    ushort objRoom = vm.Context.GetObjectRoom(obj);
+                    float doorMul = (!isPlayerFreeWill && !isUrgentVitalActor && IsRoomDispatchThrottled(objRoom, simTick)) ? 0.15f : 1.0f;
                     bool objectHadUsableCandidate = false;
+                    int actionsBeforeObj = activeActions.Count;
 
                     foreach (var entry in obj.TreeTable.AutoInteractions)
                     {
                         if (entry == null) continue;
                         uint id = entry.TTAIndex;
-                        bool joinable = obj.TreeTable.Interactions.Any(x => x.JoiningIndex == id);
+                        bool joinable = !isDisputed && obj.TreeTable.Interactions.Any(x => x.JoiningIndex == id);
                         if (inUse && !joinable) continue;
                         if (!joinable && npcUsageCount >= 1) continue;
                         if (joinable && npcUsageCount >= MAX_NPCS_PER_JOINABLE_OBJECT) continue;
@@ -1254,12 +1346,10 @@ namespace FSO.Server.Servers.Lot.Domain
                         if (isPlayerFreeWill)
                             score *= GetPlayerNeedBoostMultiplier(npc, obj, entry, isBed, isShowerOrTub);
                         else if (isLotResident)
-                            score *= GetResidentNeedBoostMultiplier(npc, isBed, isShowerOrTub, isResidentialLot, currentHour) * GetTraitScoreMultiplier(trait, obj, entry);
-                        else
-                            score *= GetTraitScoreMultiplier(trait, obj, entry);
+                            score *= GetResidentNeedBoostMultiplier(npc, isBed, isShowerOrTub, isResidentialLot, currentHour);
 
-                        // Recent-object penalty to stop repetitive loops.
-                        score *= recencyMul;
+                        // Recent-object penalty, proximity crowd and door throttling.
+                        score *= recencyMul * crowdMul * doorMul;
 
                         // Light penalty when another NPC is already targeting a joinable object.
                         if (joinable && npcUsageCount == 1)
@@ -1272,7 +1362,7 @@ namespace FSO.Server.Servers.Lot.Domain
                         var humanStationCat = ctx.HumanActiveStationCategory;
                         uint candGuid = (obj.MasterDefinition ?? obj.Object?.OBJ)?.GUID ?? 0;
                         var candCat = (humanStationCat != CoopStationCategory.None) ? ClassifyCoopStation(obj) : CoopStationCategory.None;
-                        bool allowMirror = ctx.EnableCoopBots && !ctx.IsPlayerFreeWill && !ctx.SuppressCoopMirroring && !HasUrgentNeed(npc);
+                        bool allowMirror = ctx.EnableCoopBots && !ctx.IsPlayerFreeWill && !ctx.SuppressCoopMirroring && !isUrgentVitalActor;
 
                         if (score > minScore)
                         {
@@ -1282,7 +1372,12 @@ namespace FSO.Server.Servers.Lot.Domain
                                 if (IsDisallowedAutonomousInteraction(itemNorm, npc, isPlayerFreeWill, isResidentialLot, isLotResident))
                                     continue;
 
+                                if (worstUrgentMotive.HasValue && DoesTargetHelpMotive(obj, entry, itemNorm, worstUrgentMotive.Value, isBed, isShowerOrTub))
+                                    anyPass1HelpsWorstNeed = true;
+
                                 bool itemPassive = IsPassiveDecorInteraction(itemNorm);
+                                string actKey = ClassifyActivityKey(obj, itemNorm);
+                                float traitMul = isPlayerFreeWill ? 1.0f : GetTraitScoreMultiplier(trait, obj, entry, itemNorm);
                                 float groupMealMul = GetResidentGroupMealMultiplier(obj, item.Name, isLotResident, hasOtherSims);
                                 float mirrorMul = GetActivityMirroringMultiplier(
                                     allowMirror,
@@ -1293,15 +1388,28 @@ namespace FSO.Server.Servers.Lot.Domain
                                     candGuid,
                                     candCat,
                                     itemNorm);
-                                item.Score = (itemPassive && !isPassive ? score * 0.08f : score) * groupMealMul * mirrorMul;
+                                bool isMirrorMatch = mirrorMul > 1.01f;
+                                float diversityMul = (isPlayerFreeWill || isUrgentVitalActor || isMirrorMatch)
+                                    ? 1.0f
+                                    : (GetRecentActivityKeyMultiplier(npc.PersistID, actKey)
+                                        * ComputeGroupActivityDiversityMultiplier(
+                                            actKey,
+                                            CountRecentLotActivity(actKey),
+                                            GetActiveConcurrentActivityCount(ctx, actKey)));
+
+                                item.Score = (itemPassive && !isPassive ? score * 0.08f : score)
+                                    * traitMul * groupMealMul * mirrorMul * diversityMul;
                                 item.Callee = obj;
                                 if (itemPassive)
-                                    passiveActions.Add((item, isShowerOrTub));
+                                    passiveActions.Add((item, isShowerOrTub, actKey));
                                 else
-                                    activeActions.Add((item, isShowerOrTub));
+                                    activeActions.Add((item, isShowerOrTub, actKey));
                             }
                         }
                     }
+
+                    if (activeActions.Count > actionsBeforeObj)
+                        processed.Add(obj.ObjectID);
 
                     if (objectHadUsableCandidate)
                     {
@@ -1311,16 +1419,19 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
 
-            // Pass 2: interactive furniture without TTAB AutoInteractions (e.g. TSO sofas, chairs, stereos).
-            if (activeActions.Count < 4)
+            // Pass 2: interactive furniture without TTAB AutoInteractions (e.g. TSO sofas, chairs, stereos),
+            // OR when a resident/player has a low vital need that Pass 1's random sample missed.
+            bool needsVitalFallback = worstUrgentMotive.HasValue && !anyPass1HelpsWorstNeed;
+            if (activeActions.Count < 4 || needsVitalFallback)
             {
                 EvaluateNonAutonomyFurniture(
                     vm, npc, ctx, trait, processed, activeActions,
+                    needsVitalFallback,
                     ref scannedLeaders, ref eodSkipped);
             }
 
             validCount = activeActions.Count + passiveActions.Count;
-            List<(VMPieMenuInteraction interaction, bool isShowerOrTub)> pool;
+            List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)> pool;
             if (activeActions.Count > 0)
             {
                 pool = activeActions;
@@ -1361,6 +1472,9 @@ namespace FSO.Server.Servers.Lot.Domain
             long cooldown = pickedEntry.isShowerOrTub ? OBJECT_COOLDOWN_TICKS * 2L : OBJECT_COOLDOWN_TICKS;
             _objectCooldownUntilTick[(npc.PersistID, selection.Callee.ObjectID)] = simTick + cooldown;
             RecordRecentObject(npc.PersistID, selection.Callee.ObjectID);
+            RecordRecentActivity(npc.PersistID, pickedEntry.activityKey);
+            if (!isPlayerFreeWill)
+                RecordRoomDispatch(vm.Context.GetObjectRoom(selection.Callee), simTick);
             chosenLabel = $"{selection.Callee.ToString()} / {selection.Name ?? "?"} (score={selection.Score:0.000})";
 
             return new VMNetInteractionCmd
@@ -1379,7 +1493,8 @@ namespace FSO.Server.Servers.Lot.Domain
             NpcDecisionContext ctx,
             NpcPersonalityTrait trait,
             HashSet<short> processed,
-            List<(VMPieMenuInteraction interaction, bool isShowerOrTub)> activeActions,
+            List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)> activeActions,
+            bool needsVitalFallback,
             ref int scannedLeaders,
             ref int eodSkipped)
         {
@@ -1393,14 +1508,24 @@ namespace FSO.Server.Servers.Lot.Domain
             bool isPlayerFreeWill = ctx.IsPlayerFreeWill;
             bool isVisitorOnResidential = !isPlayerFreeWill && !isLotResident && isResidentialLot;
             bool hasOtherSims = isLotResident && HasOtherActiveSimsOnLot(vm, avatar);
+            bool isUrgentVitalActor = HasUrgentNeed(avatar);
+            short pBladder = avatar.GetMotiveData(VMMotive.Bladder);
+            short pHunger = avatar.GetMotiveData(VMMotive.Hunger);
             var humanTargetObjIds = ctx.ProtectedHumanLeaderObjIds;
             var npcUsageCounts = ctx.NpcObjectUsageCounts;
             var pos1 = avatar.Position;
             int inspected = 0;
+            int startIndex = _nonAutoFurnitureCursor % entities.Count;
+            int endOffset = 0;
+            bool scanExtraVitals = needsVitalFallback && isPlayerFreeWill;
 
-            for (int idx = 0; idx < entities.Count && inspected < MAX_NON_AUTO_CANDIDATES; idx++)
+            for (int idx = 0; idx < entities.Count; idx++)
             {
-                var iobj = entities[idx];
+                if (inspected >= MAX_NON_AUTO_CANDIDATES && !scanExtraVitals)
+                    break;
+
+                endOffset = idx + 1;
+                var iobj = entities[(startIndex + idx) % entities.Count];
                 if (iobj is not VMGameObject || iobj.Dead || iobj.Position == LotTilePos.OUT_OF_WORLD)
                     continue;
 
@@ -1423,6 +1548,15 @@ namespace FSO.Server.Servers.Lot.Domain
                     _objectCooldownUntilTick.Remove((avatar.PersistID, obj.ObjectID));
                 }
 
+                bool isBed = IsBedObject(obj);
+                bool isShowerOrTub = IsShowerOrBathtub(obj);
+                bool isToilet = IsToiletObject(obj);
+                bool isFridge = IsFridgeObject(obj);
+                bool isVitalObj = isBed || isShowerOrTub || isToilet || isFridge;
+
+                if (inspected >= MAX_NON_AUTO_CANDIDATES && !isVitalObj)
+                    continue;
+
                 if (IsBlockedOrEodObject(obj))
                 {
                     eodSkipped++;
@@ -1432,7 +1566,6 @@ namespace FSO.Server.Servers.Lot.Domain
                 if (!IsInteractiveFurnitureCandidate(obj))
                     continue;
 
-                bool isBed = IsBedObject(obj);
                 if (isBed)
                 {
                     if (isVisitorOnResidential)
@@ -1451,7 +1584,18 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
 
                 int npcUsageCount = (npcUsageCounts != null && npcUsageCounts.TryGetValue(obj.ObjectID, out int cnt)) ? cnt : 0;
-                bool isShowerOrTub = IsShowerOrBathtub(obj);
+                bool isDisputed = isToilet || isShowerOrTub || isFridge;
+                if (isDisputed && npcUsageCount >= 1)
+                    continue;
+
+                if (ShouldYieldSoleResourceToHuman(
+                    isPlayerFreeWill, isToilet, isFridge,
+                    ctx.FreeToiletCount, ctx.FreeFridgeCount,
+                    pBladder, pHunger, ctx.HasHumanOnLot))
+                {
+                    continue;
+                }
+
                 if (isShowerOrTub)
                 {
                     if (isVisitorOnResidential)
@@ -1496,7 +1640,13 @@ namespace FSO.Server.Servers.Lot.Domain
                     Math.Pow(pos1.y - pos2.y, 2) +
                     Math.Pow((pos1.Level - pos2.Level) * 320, 2.0)) / 16.0f;
                 bool inUse = obj.GetFlag(VMEntityFlags.Occupied);
+                if (isDisputed && inUse)
+                    continue;
+
                 float recencyMul = GetRecencyPenaltyMultiplier(avatar.PersistID, obj.ObjectID);
+                float crowdMul = isPlayerFreeWill ? 1.0f : ComputeProximityCrowdMultiplier(CountNearbyNpcs(ctx, pos2), isUrgentVitalActor);
+                ushort objRoom = vm.Context.GetObjectRoom(obj);
+                float doorMul = (!isPlayerFreeWill && !isUrgentVitalActor && IsRoomDispatchThrottled(objRoom, ctx.SimTick)) ? 0.15f : 1.0f;
 
                 foreach (var item in menu)
                 {
@@ -1504,7 +1654,7 @@ namespace FSO.Server.Servers.Lot.Domain
                     if ((item.Entry.Flags & TTABFlags.Debug) != 0) continue;
 
                     uint id = item.Entry.TTAIndex;
-                    bool joinable = obj.TreeTable.Interactions.Any(x => x.JoiningIndex == id);
+                    bool joinable = !isDisputed && obj.TreeTable.Interactions.Any(x => x.JoiningIndex == id);
                     if (inUse && !joinable) continue;
                     if (!joinable && npcUsageCount >= 1) continue;
                     if (joinable && npcUsageCount >= MAX_NPCS_PER_JOINABLE_OBJECT) continue;
@@ -1516,24 +1666,36 @@ namespace FSO.Server.Servers.Lot.Domain
                     if (IsPassiveDecorInteraction(norm))
                         continue;
 
+                    string actKey = ClassifyActivityKey(obj, norm);
                     float score = ScoreNonAutonomyInteraction(avatar, obj, norm, trait, isPlayerFreeWill, isLotResident, isBed, isShowerOrTub);
                     score *= GetResidentGroupMealMultiplier(obj, item.Name, isLotResident, hasOtherSims);
+                    bool isMirrorMatch = false;
                     if (ctx.EnableCoopBots && !isPlayerFreeWill && !ctx.SuppressCoopMirroring && ctx.HumanActiveStationCategory != CoopStationCategory.None)
                     {
                         uint candGuid = (obj.MasterDefinition ?? obj.Object?.OBJ)?.GUID ?? 0;
                         var candCat = ClassifyCoopStation(obj);
-                        score *= GetActivityMirroringMultiplier(
+                        float mirrorMul = GetActivityMirroringMultiplier(
                             true,
                             false,
-                            HasUrgentNeed(avatar),
+                            isUrgentVitalActor,
                             ctx.HumanActiveStationGuid,
                             ctx.HumanActiveStationCategory,
                             candGuid,
                             candCat,
                             norm);
+                        isMirrorMatch = mirrorMul > 1.01f;
+                        score *= mirrorMul;
                     }
                     score /= (1f + 0.02f * distance);
-                    score *= recencyMul;
+                    score *= recencyMul * crowdMul * doorMul;
+                    if (!isPlayerFreeWill && !isUrgentVitalActor && !isMirrorMatch)
+                    {
+                        score *= GetRecentActivityKeyMultiplier(avatar.PersistID, actKey);
+                        score *= ComputeGroupActivityDiversityMultiplier(
+                            actKey,
+                            CountRecentLotActivity(actKey),
+                            GetActiveConcurrentActivityCount(ctx, actKey));
+                    }
                     if (joinable && npcUsageCount == 1)
                         score *= 0.70f;
 
@@ -1541,10 +1703,13 @@ namespace FSO.Server.Servers.Lot.Domain
                     {
                         item.Score = score;
                         item.Callee = obj;
-                        activeActions.Add((item, isShowerOrTub));
+                        activeActions.Add((item, isShowerOrTub, actKey));
                     }
                 }
             }
+
+            if (endOffset > 0)
+                _nonAutoFurnitureCursor = (startIndex + endOffset) % entities.Count;
         }
 
         private static bool IsInteractiveFurnitureCandidate(VMEntity obj)
@@ -1641,10 +1806,14 @@ namespace FSO.Server.Servers.Lot.Domain
             }
             else
             {
+                bool isLeisureRead = IsLeisureReadingInteraction(normName);
                 score *= trait switch
                 {
                     NpcPersonalityTrait.Relaxed => (normName.Contains("sit") || normName.Contains("watch") || normName.Contains("dance")) ? 1.25f : 1.0f,
-                    NpcPersonalityTrait.Curious => (objDef != null && objDef.RatingSkillFlags != 0) ? 1.25f : 1.0f,
+                    NpcPersonalityTrait.Curious => (!isLeisureRead && objDef != null && objDef.RatingSkillFlags != 0) ? 1.25f : 1.0f,
+                    NpcPersonalityTrait.Artistic => (normName.Contains("paint") || normName.Contains("play") || (objDef != null && (objDef.RatingSkillFlags & 4) != 0)) ? 1.28f : 1.0f,
+                    NpcPersonalityTrait.Handy => (normName.Contains("repair") || normName.Contains("craft") || normName.Contains("gnome") || (objDef != null && (objDef.RatingSkillFlags & 16) != 0)) ? 1.25f : 1.0f,
+                    NpcPersonalityTrait.Active => (normName.Contains("dance") || normName.Contains("exercise") || normName.Contains("work out") || normName.Contains("swim")) ? 1.28f : 1.0f,
                     NpcPersonalityTrait.Sociable => (normName.Contains("dance") || normName.Contains("play") || normName.Contains("turn on")) ? 1.20f : 1.0f,
                     _ => 1.0f,
                 };
@@ -1729,7 +1898,7 @@ namespace FSO.Server.Servers.Lot.Domain
 
             if (isSleepingOrBedAction)
             {
-                if (energy >= 95)
+                if (energy >= 90)
                 {
                     reason = "energy_full";
                     return true;
@@ -2172,19 +2341,293 @@ namespace FSO.Server.Servers.Lot.Domain
             return 1f;
         }
 
-        private static float GetTraitScoreMultiplier(NpcPersonalityTrait trait, VMEntity obj, TTABInteraction entry)
+        private static float GetTraitScoreMultiplier(NpcPersonalityTrait trait, VMEntity obj, TTABInteraction entry, string normName)
         {
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
+            bool isLeisureRead = IsLeisureReadingInteraction(normName);
             return trait switch
             {
                 NpcPersonalityTrait.Sociable => AdvertisesPositiveMotive(entry, VMMotive.Social) ? 1.25f : 1.0f,
-                NpcPersonalityTrait.Curious => IsSkillObject(obj, entry) ? 1.28f : 1.0f,
+                NpcPersonalityTrait.Curious => (!isLeisureRead && IsSkillObject(obj, entry)) ? 1.28f : 1.0f,
+                NpcPersonalityTrait.Artistic => ((objDef != null && (objDef.RatingSkillFlags & 4) != 0)
+                    || (normName != null && (normName.Contains("paint") || normName.Contains("play"))))
+                    ? 1.28f : 1.0f,
+                NpcPersonalityTrait.Handy => ((objDef != null && (objDef.RatingSkillFlags & 16) != 0)
+                    || (normName != null && (normName.Contains("gnome") || normName.Contains("craft") || normName.Contains("tinker"))))
+                    ? 1.25f : 1.0f,
+                NpcPersonalityTrait.Active => ((objDef != null && (objDef.RatingSkillFlags & 32) != 0)
+                    || (normName != null && (normName.Contains("exercise") || normName.Contains("work out") || normName.Contains("swim") || normName.Contains("dance"))))
+                    ? 1.28f : 1.0f,
                 NpcPersonalityTrait.Relaxed => (AdvertisesPositiveMotive(entry, VMMotive.Fun)
                     || AdvertisesPositiveMotive(entry, VMMotive.Comfort)
                     || (objDef != null && (objDef.RatingFun > 0 || objDef.RatingComfort > 0)))
                     ? 1.25f : 1.0f,
                 _ => 1.0f,
             };
+        }
+
+        internal static bool IsVitalActivityKey(string key)
+        {
+            return key == "food" || key == "toilet" || key == "shower" || key == "bed";
+        }
+
+        internal static string ClassifyActivityKey(VMEntity obj, string normName)
+        {
+            string norm = normName ?? string.Empty;
+            if (IsLeisureReadingInteraction(norm)) return "read_book";
+            if (norm.Contains("study")) return "study_book";
+
+            if (obj != null)
+            {
+                if (IsToiletObject(obj)) return "toilet";
+                if (IsShowerOrBathtub(obj)) return "shower";
+                if (IsBedObject(obj)) return "bed";
+                if (IsCookingOrFoodObject(obj)) return "food";
+                if (IsHotTubObject(obj)) return "hottub";
+
+                string text = GetObjectSearchText(obj);
+                if (text.Contains("piano") || text.Contains("guitar") || text.Contains("synth") || text.Contains("keyboard")) return "piano";
+                if (text.Contains("telescope")) return "telescope";
+                if (text.Contains("tv") || text.Contains("television")) return "tv";
+                if (text.Contains("computer") || text.Contains("pc")) return "computer";
+                if (text.Contains("pinball") || text.Contains("arcade")) return "arcade";
+                if (text.Contains("chess")) return "chess";
+                if (text.Contains("easel")) return "easel";
+                if (text.Contains("stereo") || text.Contains("jukebox") || text.Contains("radio")) return "stereo";
+                if (text.Contains("treadmill") || text.Contains("exercise") || text.Contains("weight") || text.Contains("bench")) return "exercise";
+                if (text.Contains("sofa") || text.Contains("couch") || text.Contains("loveseat") || text.Contains("chair") || text.Contains("recliner")) return "sofa_sit";
+
+                uint guid = (obj.MasterDefinition ?? obj.Object?.OBJ)?.GUID ?? 0;
+                return $"guid:{guid:X}:{norm}";
+            }
+
+            return norm;
+        }
+
+        internal static float ComputeGroupActivityDiversityMultiplier(string activityKey, int recentLotCount, int activeConcurrentCount)
+        {
+            if (IsVitalActivityKey(activityKey))
+                return 1.0f;
+
+            float mul = 1.0f / (1.0f + 0.55f * Math.Max(0, recentLotCount) + 0.75f * Math.Max(0, activeConcurrentCount));
+            if (activityKey == "read_book")
+            {
+                if (activeConcurrentCount >= 2) mul *= 0.12f;
+                else if (activeConcurrentCount == 1) mul *= 0.45f;
+            }
+            return Math.Max(0.03f, mul);
+        }
+
+        internal static float ComputeProximityCrowdMultiplier(int nearbyNpcCount, bool isUrgentVitalNeed)
+        {
+            if (isUrgentVitalNeed || nearbyNpcCount <= 0)
+                return 1.0f;
+            return 1.0f / (1.0f + 0.35f * nearbyNpcCount);
+        }
+
+        internal static bool ShouldYieldSoleResourceToHuman(
+            bool isPlayerFreeWill,
+            bool isToilet,
+            bool isFridge,
+            int freeToiletCount,
+            int freeFridgeCount,
+            short bladder,
+            short hunger,
+            bool hasHumanOnLot)
+        {
+            if (isPlayerFreeWill || !hasHumanOnLot)
+                return false;
+            if (isToilet && freeToiletCount == 1 && bladder >= -25)
+                return true;
+            if (isFridge && freeFridgeCount == 1 && hunger >= -25)
+                return true;
+            return false;
+        }
+
+        private void RecordRecentActivity(uint npcId, string activityKey)
+        {
+            if (string.IsNullOrEmpty(activityKey) || IsVitalActivityKey(activityKey))
+                return;
+
+            if (!_recentActivityKeys.TryGetValue(npcId, out var list))
+            {
+                list = new LinkedList<string>();
+                _recentActivityKeys[npcId] = list;
+            }
+
+            list.Remove(activityKey);
+            list.AddFirst(activityKey);
+            while (list.Count > RECENT_ACTIVITY_HISTORY_SIZE)
+                list.RemoveLast();
+
+            _recentLotActivities.AddFirst(activityKey);
+            while (_recentLotActivities.Count > RECENT_LOT_ACTIVITY_HISTORY_SIZE)
+                _recentLotActivities.RemoveLast();
+        }
+
+        private float GetRecentActivityKeyMultiplier(uint npcId, string activityKey)
+        {
+            if (string.IsNullOrEmpty(activityKey) || IsVitalActivityKey(activityKey))
+                return 1.0f;
+            if (!_recentActivityKeys.TryGetValue(npcId, out var list))
+                return 1.0f;
+
+            int index = 0;
+            for (var node = list.First; node != null; node = node.Next, index++)
+            {
+                if (node.Value == activityKey)
+                {
+                    return index < RecencyPenaltyMultipliers.Length
+                        ? RecencyPenaltyMultipliers[index]
+                        : 0.90f;
+                }
+            }
+            return 1.0f;
+        }
+
+        private int CountRecentLotActivity(string activityKey)
+        {
+            if (string.IsNullOrEmpty(activityKey) || IsVitalActivityKey(activityKey))
+                return 0;
+
+            int count = 0;
+            for (var node = _recentLotActivities.First; node != null; node = node.Next)
+            {
+                if (node.Value == activityKey)
+                    count++;
+            }
+            return count;
+        }
+
+        private static int GetActiveConcurrentActivityCount(NpcDecisionContext ctx, string activityKey)
+        {
+            if (ctx?.ActiveNpcActivityCounts == null || string.IsNullOrEmpty(activityKey) || IsVitalActivityKey(activityKey))
+                return 0;
+            return ctx.ActiveNpcActivityCounts.TryGetValue(activityKey, out int c) ? c : 0;
+        }
+
+        private static int CountNearbyNpcs(NpcDecisionContext ctx, LotTilePos targetPos)
+        {
+            var positions = ctx?.ActiveNpcPositions;
+            if (positions == null || positions.Count == 0 || targetPos == LotTilePos.OUT_OF_WORLD)
+                return 0;
+
+            int count = 0;
+            for (int i = 0; i < positions.Count; i++)
+            {
+                var p = positions[i];
+                if (p.level != targetPos.Level) continue;
+                int dx = p.tileX - targetPos.TileX;
+                int dy = p.tileY - targetPos.TileY;
+                if (dx * dx + dy * dy <= 9)
+                    count++;
+            }
+            return count;
+        }
+
+        private void RecordRoomDispatch(ushort roomId, long simTick)
+        {
+            if (!_roomDispatchTicks.TryGetValue(roomId, out var queue))
+            {
+                queue = new Queue<long>();
+                _roomDispatchTicks[roomId] = queue;
+            }
+            while (queue.Count > 0 && (simTick - queue.Peek()) >= DOOR_DISPATCH_WINDOW_TICKS)
+                queue.Dequeue();
+            queue.Enqueue(simTick);
+        }
+
+        private bool IsRoomDispatchThrottled(ushort roomId, long simTick)
+        {
+            if (!_roomDispatchTicks.TryGetValue(roomId, out var queue))
+                return false;
+            while (queue.Count > 0 && (simTick - queue.Peek()) >= DOOR_DISPATCH_WINDOW_TICKS)
+                queue.Dequeue();
+            return queue.Count >= DOOR_DISPATCH_MAX_PER_WINDOW;
+        }
+
+        internal static bool IsFridgeObject(VMEntity obj)
+        {
+            if (obj == null) return false;
+            string text = GetObjectSearchText(obj);
+            return text.Contains("fridge") || text.Contains("refrigerator");
+        }
+
+        internal static bool IsDisputedSingleUseObject(VMEntity obj)
+        {
+            return obj != null && (IsToiletObject(obj) || IsShowerOrBathtub(obj) || IsFridgeObject(obj));
+        }
+
+        internal static short GetShortTermRelationship(VMAvatar from, VMAvatar to)
+        {
+            if (from?.MeToPersist == null || to == null || to.PersistID == 0)
+                return 0;
+            if (from.MeToPersist.TryGetValue(to.PersistID, out var values) && values != null && values.Count > 0)
+                return values[0];
+            return 0;
+        }
+
+        public static bool CanReceiveSocialSupport(VMAvatar human, bool isJobLot)
+        {
+            if (isJobLot || human == null || human.Dead || human.KillTimeout != -1 || human.Thread == null)
+                return false;
+            if (human.Position == LotTilePos.OUT_OF_WORLD)
+                return false;
+            if (human.GetMotiveData(VMMotive.SleepState) != 0)
+                return false;
+            if (human.Thread.EODConnection != null || human.Thread.BlockingState != null)
+                return false;
+            if (HasPendingIncomingSocial(human))
+                return false;
+            if (human.GetPersonData(VMPersonDataVariable.SocialTargetID) != 0)
+                return false;
+            if (human.Thread.Stack != null && human.Thread.Stack.Count > 0 && human.Thread.Stack[human.Thread.Stack.Count - 1] is VMRoutingFrame)
+                return false;
+
+            if (human.Thread.Queue != null)
+            {
+                for (int i = 0; i < human.Thread.Queue.Count; i++)
+                {
+                    var q = human.Thread.Queue[i];
+                    if (q?.ActionRoutine?.ID == LEAVE_LOT_TREE_ID)
+                        return false;
+                }
+            }
+
+            var active = human.Thread.ActiveAction;
+            if (active != null && active.Mode != VMQueueMode.Idle && active.Priority > (short)VMQueuePriority.Idle)
+            {
+                if (active.ActionRoutine?.ID == LEAVE_LOT_TREE_ID)
+                    return false;
+                if (active.Callee is VMAvatar)
+                    return false;
+                if (active.Callee != null)
+                {
+                    uint calleeGuid = (active.Callee.MasterDefinition ?? active.Callee.Object?.OBJ)?.GUID ?? 0;
+                    if (calleeGuid == 0x000007C4)
+                        return false;
+                    if (IsBedObject(active.Callee) || IsShowerOrBathtub(active.Callee) || IsToiletObject(active.Callee))
+                        return false;
+                }
+
+                string norm = NormalizeInteractionName(active.Name);
+                if (norm.Contains("sleep")
+                    || norm.Contains("nap")
+                    || norm.Contains("shower")
+                    || norm.Contains("bath")
+                    || norm.Contains("bathe")
+                    || norm.Contains("toilet")
+                    || norm.Contains("go here")
+                    || norm.Contains("wash hands")
+                    || norm.Contains("brush teeth")
+                    || norm.Contains("freshen")
+                    || (norm.Contains("wash") && !norm.Contains("dish")))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static bool IsSkillObject(VMEntity obj, TTABInteraction entry)
@@ -2207,10 +2650,17 @@ namespace FSO.Server.Servers.Lot.Domain
         internal static string GetObjectSearchText(VMEntity obj)
         {
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
+            uint guid = objDef?.GUID ?? 0;
+            if (guid != 0 && _searchTextByGuid.TryGetValue(guid, out string cached))
+                return cached;
+
             string name = obj.ToString() ?? "";
             string label = objDef?.ChunkLabel ?? "";
             string file = obj.Object?.Resource?.MainIff?.Filename ?? "";
-            return $"{name} {label} {file}".ToLowerInvariant();
+            string computed = $"{name} {label} {file}".ToLowerInvariant();
+            if (guid != 0)
+                _searchTextByGuid[guid] = computed;
+            return computed;
         }
 
         internal static bool IsBedObject(VMEntity obj)
@@ -2252,7 +2702,7 @@ namespace FSO.Server.Servers.Lot.Domain
             if (human == null || human.Dead || human.KillTimeout != -1 || human.Thread == null)
                 return true;
 
-            if (human.GetMotiveData(VMMotive.SleepState) > 0)
+            if (human.GetMotiveData(VMMotive.SleepState) != 0)
                 return true;
 
             if (human.GetMotiveData(VMMotive.Bladder) < -30
@@ -2309,25 +2759,49 @@ namespace FSO.Server.Servers.Lot.Domain
             return false;
         }
 
-        private static List<(VMPieMenuInteraction interaction, bool isShowerOrTub)> TakeTopActions(
-            List<(VMPieMenuInteraction interaction, bool isShowerOrTub)> list,
+        private static List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)> TakeTopActions(
+            List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)> list,
             int count)
         {
-            var result = new List<(VMPieMenuInteraction interaction, bool isShowerOrTub)>();
+            var result = new List<(VMPieMenuInteraction interaction, bool isShowerOrTub, string activityKey)>();
+            var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+            float topScore = list.Count > 0 ? list[0].interaction.Score : 0f;
+            bool forceDominantVital = list.Count > 1
+                && IsVitalActivityKey(list[0].activityKey)
+                && topScore >= list[1].interaction.Score * 3.0f;
+
             foreach (var entry in list)
             {
                 var action = entry.interaction;
                 short users = action.Callee.GetValue(VMStackObjectVariable.UseCount);
-                if (users == 0 || action.Callee.TreeTable.Interactions.Any(x => x.JoiningIndex == action.ID))
+                if (users != 0 && !action.Callee.TreeTable.Interactions.Any(x => x.JoiningIndex == action.ID))
+                    continue;
+
+                if (!forceDominantVital && !string.IsNullOrEmpty(entry.activityKey) && !usedKeys.Add(entry.activityKey))
+                    continue;
+
+                result.Add(entry);
+                if (result.Count >= count || forceDominantVital) break;
+            }
+
+            if (result.Count == 0 && list.Count > 0)
+            {
+                foreach (var entry in list)
                 {
-                    result.Add(entry);
-                    if (result.Count >= count) break;
+                    var action = entry.interaction;
+                    short users = action.Callee.GetValue(VMStackObjectVariable.UseCount);
+                    if (users == 0 || action.Callee.TreeTable.Interactions.Any(x => x.JoiningIndex == action.ID))
+                    {
+                        result.Add(entry);
+                        if (result.Count >= count) break;
+                    }
                 }
             }
+
             return result;
         }
 
-        private VMNetGotoCmd ChooseWanderGoto(VM vm, VMAvatar npc)
+        private VMNetGotoCmd ChooseWanderGoto(VM vm, VMAvatar npc, NpcDecisionContext ctx)
         {
             var arch = vm.Context.Architecture;
             if (arch == null) return null;
@@ -2336,35 +2810,105 @@ namespace FSO.Server.Servers.Lot.Domain
             int maxX = Math.Max(minX, arch.Width - 3);
             int minY = 2;
             int maxY = Math.Max(minY, arch.Height - 3);
+            sbyte maxStories = (sbyte)Math.Max(1, arch.Stories);
 
             LotTilePos anchor = npc.Position;
-            var human = vm.Context.ObjectQueries.Avatars
-                .OfType<VMAvatar>()
-                .FirstOrDefault(a => a != npc && a.PersistID != 0 && a.KillTimeout == -1 && a.Position != LotTilePos.OUT_OF_WORLD);
+            sbyte level = Math.Clamp(npc.Position.Level, (sbyte)1, maxStories);
+            bool anchorOnHuman = _rng.Next(4) == 0;
 
-            if (human != null)
+            if (anchorOnHuman)
             {
-                anchor = human.Position;
+                var human = vm.Context.ObjectQueries.Avatars
+                    .OfType<VMAvatar>()
+                    .FirstOrDefault(a => a != npc && a.PersistID != 0 && (ctx?.IsNpcFunc == null || !ctx.IsNpcFunc(a.PersistID)) && a.KillTimeout == -1 && a.Position != LotTilePos.OUT_OF_WORLD);
+
+                if (human != null)
+                {
+                    anchor = human.Position;
+                    level = Math.Clamp(human.Position.Level, (sbyte)1, maxStories);
+                }
+                else
+                {
+                    anchorOnHuman = false;
+                }
             }
-            else
+
+            if (!anchorOnHuman && vm.Entities != null)
             {
-                var mailbox = vm.Entities.FirstOrDefault(x => x.Object?.OBJ?.GUID == 0xEF121974 || x.Object?.OBJ?.GUID == 0x1D95C9B0);
-                if (mailbox != null && mailbox.Position != LotTilePos.OUT_OF_WORLD)
-                    anchor = mailbox.Position;
+                // Pick a room/zone weighted by lowest NPC occupancy across all accessible stories.
+                var roomAnchors = new Dictionary<(ushort roomId, sbyte lvl), LotTilePos>();
+                for (int i = 0; i < vm.Entities.Count; i++)
+                {
+                    var ent = vm.Entities[i];
+                    if (ent is not VMGameObject go || go.Dead || go.Disabled > 0 || go.Position == LotTilePos.OUT_OF_WORLD)
+                        continue;
+                    if (go.Position.Level < 1 || go.Position.Level > maxStories)
+                        continue;
+                    var def = go.MasterDefinition ?? go.Object?.OBJ;
+                    if (def == null) continue;
+                    bool usefulZone = (def.FunctionFlags & (1 | 4 | 8 | 16 | 32)) != 0
+                        || def.RatingFun > 0 || def.RatingComfort > 0 || def.RatingSkillFlags != 0;
+                    if (!usefulZone) continue;
+
+                    ushort roomId = vm.Context.GetObjectRoom(go);
+                    var key = (roomId, go.Position.Level);
+                    if (!roomAnchors.ContainsKey(key))
+                        roomAnchors[key] = go.Position;
+                }
+
+                if (roomAnchors.Count > 0)
+                {
+                    var zones = roomAnchors.ToList();
+                    var weights = new double[zones.Count];
+                    double total = 0.0;
+                    for (int i = 0; i < zones.Count; i++)
+                    {
+                        ushort rId = zones[i].Key.roomId;
+                        int occ = (ctx?.RoomNpcOccupancy != null && ctx.RoomNpcOccupancy.TryGetValue(rId, out int c)) ? c : 0;
+                        double w = 1.0 / (1.0 + occ);
+                        weights[i] = w;
+                        total += w;
+                    }
+
+                    double roll = _rng.NextDouble() * total;
+                    double accum = 0.0;
+                    int chosenIdx = 0;
+                    for (int i = 0; i < weights.Length; i++)
+                    {
+                        accum += weights[i];
+                        if (roll <= accum)
+                        {
+                            chosenIdx = i;
+                            break;
+                        }
+                    }
+
+                    anchor = zones[chosenIdx].Value;
+                    level = Math.Clamp(zones[chosenIdx].Key.lvl, (sbyte)1, maxStories);
+                }
+                else
+                {
+                    var mailbox = vm.Entities.FirstOrDefault(x => x.Object?.OBJ?.GUID == 0xEF121974 || x.Object?.OBJ?.GUID == 0x1D95C9B0);
+                    if (mailbox != null && mailbox.Position != LotTilePos.OUT_OF_WORLD)
+                    {
+                        anchor = mailbox.Position;
+                        level = Math.Clamp(mailbox.Position.Level, (sbyte)1, maxStories);
+                    }
+                }
             }
 
             int anchorTileX = anchor.TileX;
             int anchorTileY = anchor.TileY;
-            sbyte level = 1;
 
-            for (int attempt = 0; attempt < 12; attempt++)
+            for (int attempt = 0; attempt < 16; attempt++)
             {
-                int tx = Math.Clamp(anchorTileX + _rng.Next(-8, 9), minX, maxX);
-                int ty = Math.Clamp(anchorTileY + _rng.Next(-8, 9), minY, maxY);
+                int spread = anchorOnHuman ? 8 : 6;
+                int tx = Math.Clamp(anchorTileX + _rng.Next(-spread, spread + 1), minX, maxX);
+                int ty = Math.Clamp(anchorTileY + _rng.Next(-spread, spread + 1), minY, maxY);
 
                 int dx = tx - npc.Position.TileX;
                 int dy = ty - npc.Position.TileY;
-                if ((dx * dx + dy * dy) < 4) continue;
+                if (level == npc.Position.Level && (dx * dx + dy * dy) < 4) continue;
 
                 var pos = LotTilePos.FromBigTile((short)tx, (short)ty, level);
                 if (!vm.Context.IsOutOfBounds(pos) && !vm.Context.SolidToAvatars(pos).Solid)
@@ -2427,17 +2971,29 @@ namespace FSO.Server.Servers.Lot.Domain
         {
             if (obj == null || obj.Dead || obj is VMAvatar)
                 return CoopStationCategory.None;
-            if (IsBlockedOrEodObject(obj))
-                return CoopStationCategory.None;
-            if (IsCookingOrFoodObject(obj) || IsBedObject(obj) || IsShowerOrBathtub(obj) || IsToiletObject(obj))
-                return CoopStationCategory.None;
 
             var objDef = obj.MasterDefinition ?? obj.Object?.OBJ;
             uint guid = objDef?.GUID ?? 0;
-            ushort skillFlags = objDef?.RatingSkillFlags ?? 0;
-            string sgFile = obj.SemiGlobal?.Iff?.Filename ?? string.Empty;
-            string text = GetObjectSearchText(obj);
-            return ClassifyCoopStation(guid, sgFile, text, skillFlags);
+            if (guid != 0 && _stationCatByGuid.TryGetValue(guid, out var cachedCat))
+                return cachedCat;
+
+            CoopStationCategory result;
+            if (IsBlockedOrEodObject(obj)
+                || IsCookingOrFoodObject(obj) || IsBedObject(obj) || IsShowerOrBathtub(obj) || IsToiletObject(obj))
+            {
+                result = CoopStationCategory.None;
+            }
+            else
+            {
+                ushort skillFlags = objDef?.RatingSkillFlags ?? 0;
+                string sgFile = obj.SemiGlobal?.Iff?.Filename ?? string.Empty;
+                string text = GetObjectSearchText(obj);
+                result = ClassifyCoopStation(guid, sgFile, text, skillFlags);
+            }
+
+            if (guid != 0)
+                _stationCatByGuid[guid] = result;
+            return result;
         }
 
         internal static float GetActivityMirroringMultiplier(

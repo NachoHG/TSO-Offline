@@ -25,6 +25,7 @@ namespace FSO.Client.UI.Panels
         private readonly UIButton FreeWillCheck;
         private readonly UIButton NpcNeighborsCheck;
         private readonly UIButton NpcSocialInitCheck;
+        private readonly UIButton SocialSupportCheck;
         private readonly UIButton AutoPauseCheck;
         private readonly UIButton LotOwnerNpcsCheck;
         private readonly UIButton ResidentMaintenanceCheck;
@@ -35,6 +36,7 @@ namespace FSO.Client.UI.Panels
         private readonly UIButton FriendshipSpeedButton;
         private readonly UIButton SkillSpeedButton;
         private readonly UILabel NpcSocialInitLabel;
+        private readonly UILabel SocialSupportLabel;
         private readonly UILabel LotOwnerNpcsLabel;
         private readonly UILabel ResidentMaintenanceLabel;
         private readonly UILabel CoopBotsLabel;
@@ -82,6 +84,14 @@ namespace FSO.Client.UI.Panels
                 "Iniciativa social de NPCs",
                 "Permite que los vecinos NPC inicien saludos y charlas amistosas por su cuenta.",
                 () => ApplyToggle(c => c.NpcAllowSocialInit = !c.NpcAllowSocialInit));
+            y += CHECKBOX_STEP_Y;
+
+            (SocialSupportCheck, SocialSupportLabel) = AddToggleRow(
+                checkboxTex,
+                y,
+                "Apoyo social (aplausos y serenatas)",
+                "Vecinos cercanos animan a tu Sim con aplausos o serenatas cuando baja Social, sin interrumpir su acción actual.",
+                () => ApplyToggle(c => c.EnableSocialSupport = !c.EnableSocialSupport));
             y += CHECKBOX_STEP_Y;
 
             (AutoPauseCheck, _) = AddToggleRow(
@@ -289,6 +299,7 @@ namespace FSO.Client.UI.Panels
             FreeWillCheck.Selected = cfg.EnablePlayerFreeWill;
             NpcNeighborsCheck.Selected = cfg.EnableNpcNeighbors;
             NpcSocialInitCheck.Selected = cfg.NpcAllowSocialInit;
+            SocialSupportCheck.Selected = cfg.EnableSocialSupport;
             AutoPauseCheck.Selected = cfg.AutoPauseInBuyBuild;
             LotOwnerNpcsCheck.Selected = cfg.EnableLotOwnerNpcs;
             ResidentMaintenanceCheck.Selected = cfg.EnableResidentLotMaintenance;
@@ -308,6 +319,8 @@ namespace FSO.Client.UI.Panels
             float maintOpacity = (cfg.EnableNpcNeighbors && cfg.EnableLotOwnerNpcs) ? 1.0f : 0.55f;
             NpcSocialInitCheck.Opacity = subNpcOpacity;
             NpcSocialInitLabel.Opacity = subNpcOpacity;
+            SocialSupportCheck.Opacity = subNpcOpacity;
+            SocialSupportLabel.Opacity = subNpcOpacity;
             LotOwnerNpcsCheck.Opacity = subNpcOpacity;
             LotOwnerNpcsLabel.Opacity = subNpcOpacity;
             ResidentMaintenanceCheck.Opacity = maintOpacity;

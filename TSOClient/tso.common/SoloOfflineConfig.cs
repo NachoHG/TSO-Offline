@@ -47,6 +47,7 @@ namespace FSO.Common
         private volatile bool _autoPauseInBuyBuild = true;
         private volatile bool _enableNpcNeighbors = true;
         private volatile bool _npcAllowSocialInit = true;
+        private volatile bool _enableSocialSupport = true;
         private volatile bool _enablePlayerFreeWill = false;
         private volatile bool _enableLotOwnerNpcs = true;
         private volatile bool _enableResidentLotMaintenance = true;
@@ -95,6 +96,13 @@ namespace FSO.Common
         {
             get => _npcAllowSocialInit;
             set => _npcAllowSocialInit = value;
+        }
+
+        [JsonProperty("enableSocialSupport")]
+        public bool EnableSocialSupport
+        {
+            get => _enableSocialSupport;
+            set => _enableSocialSupport = value;
         }
 
         [JsonProperty("enablePlayerFreeWill")]
@@ -168,6 +176,7 @@ namespace FSO.Common
                 MaxNpcsOnCommunityLot = MaxNpcsOnCommunityLot,
                 NpcVisitDurationMinutes = NpcVisitDurationMinutes,
                 NpcAllowSocialInit = NpcAllowSocialInit,
+                EnableSocialSupport = EnableSocialSupport,
                 EnablePlayerFreeWill = EnablePlayerFreeWill,
                 EnableLotOwnerNpcs = EnableLotOwnerNpcs,
                 EnableResidentLotMaintenance = EnableResidentLotMaintenance,

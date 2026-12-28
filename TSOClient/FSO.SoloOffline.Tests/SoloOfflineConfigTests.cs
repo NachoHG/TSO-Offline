@@ -20,6 +20,7 @@ namespace FSO.SoloOffline.Tests
             Assert.Equal(28, cfg.NpcCatalogSize);
             Assert.Equal(NpcDensity.Animado, cfg.NpcDensity);
             Assert.True(cfg.NpcAllowSocialInit);
+            Assert.True(cfg.EnableSocialSupport);
             Assert.False(cfg.EnablePlayerFreeWill);
             Assert.True(cfg.EnableLotOwnerNpcs);
             Assert.True(cfg.EnableResidentLotMaintenance);
@@ -75,6 +76,7 @@ namespace FSO.SoloOffline.Tests
                   "autoPauseInBuyBuild": false,
                   "enableNpcNeighbors": true,
                   "npcDensity": 99,
+                  "enableSocialSupport": false,
                   "enableResidentLotMaintenance": false,
                   "enableCoopBots": false,
                   "enableUnifiedOfflineClock": true,
@@ -89,6 +91,7 @@ namespace FSO.SoloOffline.Tests
             Assert.False(parsed.EnableSpeedControls);
             Assert.False(parsed.AutoPauseInBuyBuild);
             Assert.Equal(NpcDensity.Lleno, parsed.NpcDensity);
+            Assert.False(parsed.EnableSocialSupport);
             Assert.False(parsed.EnableResidentLotMaintenance);
             Assert.False(parsed.EnableCoopBots);
             Assert.Equal(1, parsed.FriendshipGainMultiplier);
@@ -100,6 +103,7 @@ namespace FSO.SoloOffline.Tests
             Assert.NotNull(roundTrip);
             Assert.Equal(parsed.EnableSpeedControls, roundTrip.EnableSpeedControls);
             Assert.Equal(parsed.NpcDensity, roundTrip.NpcDensity);
+            Assert.Equal(parsed.EnableSocialSupport, roundTrip.EnableSocialSupport);
             Assert.Equal(parsed.EnableResidentLotMaintenance, roundTrip.EnableResidentLotMaintenance);
             Assert.Equal(parsed.EnableCoopBots, roundTrip.EnableCoopBots);
             Assert.Equal(parsed.FriendshipGainMultiplier, roundTrip.FriendshipGainMultiplier);
@@ -124,6 +128,7 @@ namespace FSO.SoloOffline.Tests
             clone.MaxNpcsOnCommunityLot = 7;
             clone.NpcVisitDurationMinutes = 60;
             clone.NpcAllowSocialInit = false;
+            clone.EnableSocialSupport = false;
             clone.EnablePlayerFreeWill = true;
             clone.EnableLotOwnerNpcs = false;
             clone.EnableResidentLotMaintenance = false;
@@ -144,6 +149,7 @@ namespace FSO.SoloOffline.Tests
             Assert.Equal(4, original.MaxNpcsOnCommunityLot);
             Assert.Equal(240, original.NpcVisitDurationMinutes);
             Assert.True(original.NpcAllowSocialInit);
+            Assert.True(original.EnableSocialSupport);
             Assert.False(original.EnablePlayerFreeWill);
             Assert.True(original.EnableLotOwnerNpcs);
             Assert.True(original.EnableResidentLotMaintenance);

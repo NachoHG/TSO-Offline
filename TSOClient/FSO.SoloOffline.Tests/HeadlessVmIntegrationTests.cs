@@ -595,16 +595,22 @@ namespace FSO.SoloOffline.Tests
                 Verified = true,
             }, pHuman);
 
-            for (int t = 0; t < 400; t++)
+            for (int t = 0; t < 900; t++)
             {
                 HeadlessVmFixture.DrainAndTick(pizzaVm, pNpcManager, pActions, ticks: 1);
                 if (pizzaPlugin.CurrentState == VMEODPizzaState.Bake || pizzaPlugin.CurrentState == VMEODPizzaState.Break)
                     break;
             }
 
+            var pzDiag = string.Join(" | ", Enumerable.Range(0, 4).Select(i =>
+            {
+                var cli = pizzaPlugin.LobbyPlayers?[i];
+                var ps = pizzaPlugin.GetPlayerState(i);
+                return $"s{i}:ava={cli?.Avatar?.PersistID ?? 0},contrib={ps?.Contrib != null},hand={ps?.Hand?.Length ?? 0},act={cli?.Avatar?.Thread?.ActiveAction?.Name ?? "none"}";
+            }));
             Assert.True(
                 pizzaPlugin.CurrentState == VMEODPizzaState.Bake || pizzaPlugin.CurrentState == VMEODPizzaState.Break,
-                $"Expected Pizza Maker bots to complete contribution, got state {pizzaPlugin.CurrentState}.");
+                $"Expected Pizza Maker bots to complete contribution, got state {pizzaPlugin.CurrentState} (timer={pizzaPlugin.RemainingTimerSeconds}, hSocial={pHuman.GetMotiveData(VMMotive.Social)}, hasSS={pNpcManager.SocialSupport.HasActiveSupportForHuman(pHuman.PersistID)}, {pzDiag}).");
 
             // Full shutdown must leave zero bots and zero EOD clients attached.
             pNpcManager.DespawnAllForShutdown(pizzaVm);
@@ -1412,6 +1418,407 @@ namespace FSO.SoloOffline.Tests
                 savedMarshal.SerializeInto(bw);
             }
             Assert.True(new FileInfo(savedFsov).Length > 0);
+        }
+
+        [Fact]
+        public void Headless_SocialSupport_ApplaudAndSerenade_RaiseSocialWithoutCancellingEasel_AndRespectExclusions()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            LoadEmptyLotVm(out var vm, LotCategory.skills);
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+            for (int t = 0; t < 30; t++) vm.Tick();
+
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+
+            // Place an easel and start painting as the human.
+            var easel = PlaceObjectOnClearSpot(vm, GUID_EASEL, 32, 32);
+            Assert.NotNull(easel);
+            Assert.True(DispatchFirstValidStationJoin(vm, human, easel, out string easelDiag), easelDiag);
+            // Let the human finish routing all the way to the easel before capturing baseline position.
+            for (int t = 0; t < 360; t++)
+            {
+                vm.Tick();
+                bool nearEasel = Math.Abs(human.Position.TileX - easel.Position.TileX) <= 1
+                    && Math.Abs(human.Position.TileY - easel.Position.TileY) <= 1;
+                bool routing = human.Thread?.Stack != null && human.Thread.Stack.Count > 0
+                    && human.Thread.Stack[human.Thread.Stack.Count - 1] is FSO.SimAntics.Engine.VMRoutingFrame;
+                if (nearEasel && !routing && t >= 30) break;
+            }
+            var paintAction = human.Thread.Queue.FirstOrDefault(q =>
+                q != null && q.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle && q.Priority > (short)FSO.SimAntics.Engine.VMQueuePriority.Idle);
+            Assert.NotNull(paintAction);
+            ushort paintUid = paintAction.UID;
+            var humanPosBefore = human.Position;
+
+            // Spawn owner (musician: Creativity = 850, STR = 50) and roommate (normal: Creativity = 100, STR = 20).
+            var actions = new Queue<Action>();
+            var soloCfg = new SoloOfflineConfig
+            {
+                Enabled = true,
+                EnableNpcNeighbors = true,
+                EnableLotOwnerNpcs = true,
+                EnableSocialSupport = true,
+                NpcAllowSocialInit = false,
+                EnableResidentLotMaintenance = false,
+                EnableCoopBots = false,
+                EnablePlayerFreeWill = false,
+                NpcDensity = NpcDensity.Normal,
+                MaxNpcsOnCommunityLot = 2,
+                MaxNpcsOnResidentialLot = 2,
+            };
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, soloConfigOverride: soloCfg);
+            npcManager.MinRealSecondsBetweenSpawns = 0.0;
+            npcManager.BrainEvalMinRealMs = 0.0;
+            npcManager.SocialSupportMinRealSeconds = 0.0;
+
+            for (int t = 0; t < 600 && (vm.GetAvatarByPersist(HeadlessVmFixture.OWNER_ID) == null || vm.GetAvatarByPersist(HeadlessVmFixture.ROOMMATE_ID) == null); t++)
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+
+            var musician = vm.GetAvatarByPersist(HeadlessVmFixture.OWNER_ID);
+            var neighbor = vm.GetAvatarByPersist(HeadlessVmFixture.ROOMMATE_ID);
+            Assert.NotNull(musician);
+            Assert.NotNull(neighbor);
+
+            // Position NPCs close to the human on level 1.
+            musician.SetPosition(LotTilePos.FromBigTile((short)(human.Position.TileX + 2), human.Position.TileY, 1), Direction.WEST, vm.Context);
+            neighbor.SetPosition(LotTilePos.FromBigTile((short)(human.Position.TileX - 2), human.Position.TileY, 1), Direction.EAST, vm.Context);
+            musician.SetPersonData(VMPersonDataVariable.CreativitySkill, 799);
+            musician.MeToPersist[human.PersistID] = new List<short> { 50, 20 };
+            human.MeToPersist[musician.PersistID] = new List<short> { 50, 20 };
+            neighbor.SetPersonData(VMPersonDataVariable.CreativitySkill, 100);
+            neighbor.MeToPersist[human.PersistID] = new List<short> { 20, 10 };
+            human.MeToPersist[neighbor.PersistID] = new List<short> { 20, 10 };
+
+            // Case B: Creativity 799 vs 800 check for TTA 48 (Serenade) in real VM pie menu.
+            var menu799 = human.GetPieMenu(vm, musician, false, false);
+            Assert.DoesNotContain(menu799, m => m?.Entry != null && m.Entry.TTAIndex == SocialSupportPlanner.TTA_SERENADE);
+            musician.SetPersonData(VMPersonDataVariable.CreativitySkill, 800);
+            var menu800 = human.GetPieMenu(vm, musician, false, false);
+            Assert.Contains(menu800, m => m?.Entry != null && m.Entry.TTAIndex == SocialSupportPlanner.TTA_SERENADE);
+            Assert.Contains(menu800, m => m?.Entry != null && m.Entry.TTAIndex == SocialSupportPlanner.TTA_APPLAUD);
+
+            // Ensure musician starts Case A completely idle so emitter ranking picks the musician (STR 50, Creativity 800)
+            // over the roommate (STR 20, Creativity 100).
+            foreach (var q in musician.Thread.Queue.Where(x => x != null && x.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle).ToList())
+                musician.Thread.CancelAction(q.UID);
+            for (int t = 0; t < 180 && !NpcAutonomyBrain.IsAvatarIdle(musician); t++)
+                vm.Tick();
+            string musDiag = $"idle={NpcAutonomyBrain.IsAvatarIdle(musician)},posture={musician.GetPersonData(VMPersonDataVariable.Posture)},urgent={NpcAutonomyBrain.HasUrgentNeed(musician)},pos={musician.Position.TileX},{musician.Position.TileY},str={NpcAutonomyBrain.GetShortTermRelationship(musician, human)}";
+            npcManager.SocialSupport.ClearAll();
+
+            // Case A: Musician opens with Serenade and chains non-intrusive support rounds (Applaud/Laugh)
+            // until Social >= 90 (full greening session), then closes session and enters long cooldown,
+            // without ever cancelling the player's painting action.
+            human.SetMotiveData(VMMotive.Social, 0);
+            bool sawSerenade = false;
+            int maxRoundsSeen = 0;
+            bool sessionClosedAtFull = false;
+            var sessionTrace = new List<string>();
+            uint lastTraceNpc = 0;
+            int lastTraceRounds = -1;
+            bool lastTraceInFlight = false;
+            for (int t = 0; t < 4500; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                if (npcManager.SocialSupport.HasSerenadedThisVisit(musician.PersistID))
+                    sawSerenade = true;
+
+                if (npcManager.SocialSupport.TryGetActiveSession(human.PersistID, out uint sNpc, out bool sInFlight, out _, out int sRounds, out _))
+                {
+                    if (sNpc != lastTraceNpc || sRounds != lastTraceRounds || sInFlight != lastTraceInFlight)
+                    {
+                        sessionTrace.Add($"t={t}:npc={sNpc}:r={sRounds}:fly={sInFlight}:soc={human.GetMotiveData(VMMotive.Social)}:can={NpcAutonomyBrain.CanReceiveSocialSupport(human, false)}:mIdle={NpcAutonomyBrain.IsAvatarIdle(musician)}:mAct={musician.Thread?.ActiveAction?.Name ?? "none"}");
+                        lastTraceNpc = sNpc; lastTraceRounds = sRounds; lastTraceInFlight = sInFlight;
+                    }
+                    Assert.True(musician.PersistID == sNpc, $"Expected musician ({musician.PersistID}) to lead greening session, got {sNpc} (musDiag: {musDiag}; trace: [{string.Join(" ; ", sessionTrace)}]).");
+                    if (sRounds > maxRoundsSeen) maxRoundsSeen = sRounds;
+                }
+                else if (lastTraceNpc != 0)
+                {
+                    sessionTrace.Add($"t={t}:END:soc={human.GetMotiveData(VMMotive.Social)}:can={NpcAutonomyBrain.CanReceiveSocialSupport(human, false)}:mIdle={NpcAutonomyBrain.IsAvatarIdle(musician)}:mAct={musician.Thread?.ActiveAction?.Name ?? "none"}");
+                    lastTraceNpc = 0; lastTraceRounds = -1; lastTraceInFlight = false;
+                }
+
+                if (sawSerenade
+                    && maxRoundsSeen >= 2
+                    && human.GetMotiveData(VMMotive.Social) >= SocialSupportPlanner.STOP_SOCIAL_THRESHOLD
+                    && !npcManager.SocialSupport.HasActiveSupportForHuman(human.PersistID))
+                {
+                    sessionClosedAtFull = true;
+                    break;
+                }
+            }
+            Assert.True(sawSerenade, $"Expected musician NPC with Creativity >= 800 and STR >= 40 to launch Serenade. Trace: [{string.Join(" ; ", sessionTrace)}]");
+            Assert.True(maxRoundsSeen >= 2, $"Expected same NPC to chain multiple support rounds, saw maxRounds={maxRoundsSeen}. Trace: [{string.Join(" ; ", sessionTrace)}]");
+            Assert.True(human.GetMotiveData(VMMotive.Social) >= SocialSupportPlanner.STOP_SOCIAL_THRESHOLD,
+                $"Expected continuous greening session to fill Social >= {SocialSupportPlanner.STOP_SOCIAL_THRESHOLD}, got {human.GetMotiveData(VMMotive.Social)} (rounds={maxRoundsSeen}). Trace: [{string.Join(" ; ", sessionTrace)}]");
+            Assert.True(sessionClosedAtFull, "Expected greening session to close once Social reached >= 90.");
+            Assert.False(npcManager.SocialSupport.IsNpcEligibleByCooldown(musician.PersistID, simTick: 0));
+            Assert.False(paintAction.NotifyIdle, "Continuous greening must NOT cancel the player's painting action.");
+            Assert.Equal(humanPosBefore.TileX, human.Position.TileX);
+            Assert.Equal(humanPosBefore.TileY, human.Position.TileY);
+
+            // Case C: Normal neighbor dispatches Applaud without cancelling painting (reset human cooldown via ticks).
+            human.SetMotiveData(VMMotive.Social, -30);
+            short socialBeforeApplaud = human.GetMotiveData(VMMotive.Social);
+            var neighborMenu = human.GetPieMenu(vm, neighbor, false, false);
+            var applaudItem = neighborMenu.FirstOrDefault(m => m?.Entry != null && m.Entry.TTAIndex == SocialSupportPlanner.TTA_APPLAUD);
+            Assert.NotNull(applaudItem);
+            vm.ForwardCommand(new VMNetInteractionCmd
+            {
+                ActorUID = neighbor.PersistID,
+                CalleeID = human.ObjectID,
+                Interaction = applaudItem.ID,
+                Param0 = applaudItem.Param0,
+                Global = applaudItem.Global,
+            });
+            for (int t = 0; t < 400 && human.GetMotiveData(VMMotive.Social) <= socialBeforeApplaud; t++)
+                vm.Tick();
+            Assert.True(human.GetMotiveData(VMMotive.Social) > socialBeforeApplaud, "Expected Applaud to raise human Social motive.");
+            Assert.False(paintAction.NotifyIdle, "Applaud must NOT cancel the player's painting action.");
+
+            // Case D: Exclusions (JobLot, Sleeping with real negative TSO SleepState=-40, and awake allowed).
+            Assert.False(NpcAutonomyBrain.CanReceiveSocialSupport(human, isJobLot: true));
+            human.SetMotiveData(VMMotive.SleepState, -40);
+            Assert.False(NpcAutonomyBrain.CanReceiveSocialSupport(human, isJobLot: false));
+            human.SetMotiveData(VMMotive.SleepState, 0);
+            Assert.True(NpcAutonomyBrain.CanReceiveSocialSupport(human, isJobLot: false));
+
+            // Case E: 1200-tick watchdog cancels stuck social support action.
+            var watchdogPlanner = new SocialSupportPlanner { MinRealSecondsBetweenSupport = 0.0 };
+            var fakeAct = new FSO.SimAntics.Engine.VMQueuedAction
+            {
+                UID = 777,
+                Callee = human,
+                Priority = (short)FSO.SimAntics.Engine.VMQueuePriority.UserDriven,
+                Mode = FSO.SimAntics.Engine.VMQueueMode.Normal,
+            };
+            neighbor.Thread.Queue.Clear();
+            neighbor.Thread.Queue.Add(fakeAct);
+            watchdogPlanner.RecordDispatch(human.PersistID, neighbor.PersistID, SocialSupportPlanner.TTA_SERENADE, simTick: 0, nowRealTs: 0);
+            Assert.Empty(watchdogPlanner.CheckActiveSupportWatchdog(vm, simTick: 1199));
+            var cancelled = watchdogPlanner.CheckActiveSupportWatchdog(vm, simTick: 1200);
+            Assert.Single(cancelled);
+            Assert.Equal((neighbor.PersistID, (ushort)777), cancelled[0]);
+            Assert.False(watchdogPlanner.HasActiveSupportForHuman(human.PersistID));
+            Assert.False(watchdogPlanner.IsNpcEligibleByCooldown(neighbor.PersistID, simTick: 1300));
+
+            npcManager.DespawnAllForShutdown(vm);
+        }
+
+        [Fact]
+        public void Headless_BookcaseRotation_AndSingleToiletAntiCongestion()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            _fixture.LoadFreshTempLotVm(out var vm, out _);
+
+            var brain = new NpcAutonomyBrain();
+            var bookcase = vm.Entities.OfType<VMGameObject>()
+                .FirstOrDefault(go => !go.Dead && go.Position != LotTilePos.OUT_OF_WORLD && NpcAutonomyBrain.GetObjectSearchText(go).Contains("book"));
+            Assert.NotNull(bookcase);
+            var readAction = new FSO.SimAntics.Engine.VMQueuedAction
+            {
+                Callee = bookcase,
+                Name = "Read a Book",
+                InteractionResult = 1,
+                Priority = (short)FSO.SimAntics.Engine.VMQueuePriority.UserDriven,
+            };
+            var studyAction = new FSO.SimAntics.Engine.VMQueuedAction
+            {
+                Callee = bookcase,
+                Name = "Study Cooking",
+                InteractionResult = 1,
+                Priority = (short)FSO.SimAntics.Engine.VMQueuePriority.UserDriven,
+            };
+            HeadlessVmFixture.JoinHumanVisitor(vm, db);
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
+            Assert.NotNull(human);
+
+            Assert.Equal(NpcActivityDurationKind.Leisure,
+                brain.ClassifyNaturalActivityDuration(human, readAction, false, 0, CoopStationCategory.SkillCooking));
+            Assert.Equal(NpcActivityDurationKind.Skill,
+                brain.ClassifyNaturalActivityDuration(human, studyAction, false, 0, CoopStationCategory.None));
+
+            // Single-toilet anti-congestion using the real lot 503 copy in %TEMP% with only 1 toilet kept.
+            _fixture.LoadFreshTempLotVm(out var toiletVm, out _);
+            var allToilets = toiletVm.Entities.OfType<VMGameObject>()
+                .Where(go => !go.Dead && go.Position != LotTilePos.OUT_OF_WORLD && NpcAutonomyBrain.IsToiletObject(go))
+                .Select(go => go.MultitileGroup?.GetInteractionGroupLeader(go) ?? go)
+                .Distinct()
+                .ToList();
+            Assert.NotEmpty(allToilets);
+            var toiletLeader = allToilets[0];
+            foreach (var extra in allToilets.Skip(1))
+            {
+                if (extra.MultitileGroup != null) extra.MultitileGroup.Delete(toiletVm.Context);
+                else if (!extra.Dead) extra.Delete(true, toiletVm.Context);
+            }
+            toiletVm.Context.Architecture.SignalAllDirty();
+
+            SeedTempNpcPool(db);
+            var soloCfg = new SoloOfflineConfig
+            {
+                Enabled = true,
+                EnableNpcNeighbors = true,
+                EnableLotOwnerNpcs = true,
+                EnableSocialSupport = false,
+                EnableResidentLotMaintenance = false,
+                EnableCoopBots = false,
+                EnablePlayerFreeWill = false,
+                NpcDensity = NpcDensity.Normal,
+                MaxNpcsOnCommunityLot = 3,
+                MaxNpcsOnResidentialLot = 3,
+            };
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, soloConfigOverride: soloCfg);
+            npcManager.MinRealSecondsBetweenSpawns = 0.0;
+            npcManager.BrainEvalMinRealMs = 0.0;
+
+            HeadlessVmFixture.JoinHumanVisitor(toiletVm, db);
+            for (int t = 0; t < 1200; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(toiletVm, npcManager, actions, ticks: 1);
+                int npcCount = toiletVm.Context.ObjectQueries.AvatarsByPersist.Values
+                    .Count(a => a.TSOState is VMTSOAvatarState s && s.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+                if (npcCount >= 2) break;
+            }
+
+            var npcs = toiletVm.Context.ObjectQueries.AvatarsByPersist.Values
+                .Where(a => a.TSOState is VMTSOAvatarState s && s.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc))
+                .ToList();
+            Assert.True(npcs.Count >= 2);
+            foreach (var n in npcs)
+                n.SetMotiveData(VMMotive.Bladder, -65);
+
+            var toiletUserIds = new HashSet<uint>();
+            int maxConcurrentToilet = 0;
+            for (int t = 0; t < 300; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(toiletVm, npcManager, actions, ticks: 1);
+                toiletUserIds.Clear();
+                foreach (var n in npcs)
+                {
+                    if (n.Thread?.Queue == null) continue;
+                    if (n.Thread.Queue.Any(q => q != null && q.Mode != FSO.SimAntics.Engine.VMQueueMode.Idle && q.Callee != null
+                        && (q.Callee.MultitileGroup?.GetInteractionGroupLeader(q.Callee)?.ObjectID ?? q.Callee.ObjectID) == toiletLeader.ObjectID))
+                    {
+                        toiletUserIds.Add(n.PersistID);
+                    }
+                }
+                if (toiletUserIds.Count > maxConcurrentToilet)
+                    maxConcurrentToilet = toiletUserIds.Count;
+            }
+
+            Assert.True(maxConcurrentToilet <= 1, $"Expected at most 1 NPC reserving/using the sole toilet, got {maxConcurrentToilet}.");
+            npcManager.DespawnAllForShutdown(toiletVm);
+        }
+
+        [Fact]
+        public void Headless_PlayerFreeWill_BedSleep_WakesAtFullEnergy_AndProtectsManualSleep()
+        {
+            using var db = _fixture.CreateSeededLotDb(out var lotPersist);
+            _fixture.LoadFreshTempLotVm(out var refVm, out _);
+            var bedSample = refVm.Entities.OfType<VMGameObject>()
+                .FirstOrDefault(go => !go.Dead && NpcAutonomyBrain.IsBedObject(go));
+            Assert.NotNull(bedSample);
+            uint bedGuid = (bedSample.MasterDefinition ?? bedSample.Object?.OBJ).GUID;
+
+            LoadEmptyLotVm(out var vm, LotCategory.residence);
+            // Join as owner so the bed works under residential permissions.
+            using (var da = db.DaFactory.Get())
+            {
+                var ownerDb = da.Avatars.Get(HeadlessVmFixture.OWNER_ID);
+                var ownerState = HeadlessVmFixture.BuildAvatarState(ownerDb, da.Users.GetById(ownerDb.user_id), [], [], [], []);
+                ownerState.Permissions = VMTSOAvatarPermissions.Owner;
+                vm.ForwardCommand(new VMNetSimJoinCmd { ActorUID = HeadlessVmFixture.OWNER_ID, AvatarState = ownerState });
+            }
+            for (int t = 0; t < 50; t++) vm.Tick();
+            var human = vm.GetAvatarByPersist(HeadlessVmFixture.OWNER_ID);
+            Assert.NotNull(human);
+
+            var bed = PlaceObjectOnClearSpot(vm, bedGuid, 32, 32);
+            Assert.NotNull(bed);
+            var bedLeader = bed.MultitileGroup?.GetInteractionGroupLeader(bed) ?? bed;
+
+            var actions = new Queue<Action>();
+            var npcManager = HeadlessVmFixture.CreateNpcManager(db, lotPersist, actions, maxCommunityNpcs: 0, maxResidentialNpcs: 0, playerFreeWill: true);
+            typeof(LotNpcManager).GetField("_lastPlayerFreeWillDecisionSimTick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .SetValue(npcManager, -10000L);
+
+            // Part 1: Auto FreeWill sends tired Sim to sleep, survives ParentIdle/ParentExit, and wakes at Energy >= 90.
+            human.SetMotiveData(VMMotive.Energy, -60);
+            bool fellAsleep = false;
+            var seenQueues = new List<string>();
+            for (int t = 0; t < 1800; t++)
+            {
+                var realTsField = typeof(LotNpcManager).GetField("_humanIdleSinceRealTs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if ((long)realTsField.GetValue(npcManager) > 1) realTsField.SetValue(npcManager, 1L);
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                if (t % 300 == 0 || (t < 700 && t % 150 == 0))
+                {
+                    var qDesc = string.Join(", ", human.Thread.Queue.Select(q => q == null ? "null" : $"{q.Name}(uid={q.UID},m={q.Mode},f={q.Flags.HasFlag(FSO.Files.Formats.IFF.Chunks.TTABFlags.FSOSkipPermissions)},id={q.Callee?.ObjectID})"));
+                    seenQueues.Add($"t={t}:E={human.GetMotiveData(VMMotive.Energy)}:S={human.GetMotiveData(VMMotive.SleepState)}:fw={AuditRegressionTests.Get<ushort>(npcManager, "_activeFreeWillActionUid")}:[{qDesc}]");
+                }
+                if (human.GetMotiveData(VMMotive.SleepState) != 0)
+                {
+                    fellAsleep = true;
+                    break;
+                }
+            }
+            string bedMenuDiag = string.Join(" | ", (bedLeader.GetPieMenu(vm, human, false, false) ?? new List<VMPieMenuInteraction>()).Select(m => m?.Name ?? "?"));
+            Assert.True(fellAsleep, $"Expected PlayerFreeWill to put tired Sim to sleep in bed {bedLeader} (guid=0x{bedGuid:X}, disabled={((VMGameObject)bedLeader).Disabled}, pos={bedLeader.Position.TileX},{bedLeader.Position.TileY}, menu=[{bedMenuDiag}]). Trace: {string.Join(" ; ", seenQueues)}");
+
+            ushort trackedUid = AuditRegressionTests.Get<ushort>(npcManager, "_activeFreeWillActionUid");
+            Assert.True(trackedUid != 0, "Expected _activeFreeWillActionUid to survive bed Sleep/ParentIdle/ParentExit transitions.");
+
+            human.SetMotiveData(VMMotive.Energy, 95);
+            bool wokeUp = false;
+            for (int t = 0; t < 600; t++)
+            {
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                if (human.GetMotiveData(VMMotive.SleepState) == 0)
+                {
+                    wokeUp = true;
+                    break;
+                }
+            }
+            Assert.True(wokeUp, "Expected PlayerFreeWill to wake Sim automatically when Energy >= 90.");
+
+            // Part 2: Manual Sleep order on the SAME bed MUST NEVER be woken even at Energy = 100.
+            // Wait until the Sim finishes exiting the bed and the pie menu offers "Sleep" again.
+            FSO.SimAntics.VMPieMenuInteraction sleepItem = null;
+            for (int t = 0; t < 480; t++)
+            {
+                vm.Tick();
+                if (t >= 30 && NpcAutonomyBrain.IsAvatarIdle(human) && human.GetMotiveData(VMMotive.SleepState) == 0)
+                {
+                    human.SetMotiveData(VMMotive.Energy, -20);
+                    var menuNow = bedLeader.GetPieMenu(vm, human, false, false);
+                    sleepItem = menuNow?.FirstOrDefault(m => m != null && !m.IsTooltip && NpcAutonomyBrain.NormalizeInteractionName(m.Name).Contains("sleep"));
+                    if (sleepItem != null) break;
+                }
+            }
+            Assert.NotNull(sleepItem);
+            vm.ForwardCommand(new VMNetInteractionCmd
+            {
+                ActorUID = human.PersistID,
+                CalleeID = bedLeader.ObjectID,
+                Interaction = sleepItem.ID,
+                Param0 = sleepItem.Param0,
+                Global = sleepItem.Global,
+            });
+            for (int t = 0; t < 900 && human.GetMotiveData(VMMotive.SleepState) == 0; t++)
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+            Assert.True(human.GetMotiveData(VMMotive.SleepState) != 0, "Expected manual Sleep to put Sim to sleep.");
+            Assert.Equal((ushort)0, AuditRegressionTests.Get<ushort>(npcManager, "_activeFreeWillActionUid"));
+
+            human.SetMotiveData(VMMotive.Energy, 100);
+            for (int t = 0; t < 360; t++)
+                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+            Assert.True(human.GetMotiveData(VMMotive.SleepState) != 0, "Manual Sleep MUST NEVER be cancelled by PlayerFreeWill even at Energy = 100.");
+
+            npcManager.DespawnAllForShutdown(vm);
         }
     }
 }
