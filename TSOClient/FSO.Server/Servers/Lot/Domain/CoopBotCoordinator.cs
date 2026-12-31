@@ -39,6 +39,7 @@ namespace FSO.Server.Servers.Lot.Domain
         private const int REQUIRED_BOTS_MAZE = 1;
         private const int REQUIRED_BOTS_BAND = 3;
         private const int REQUIRED_BOTS_NIGHTCLUB = 1;
+        private const int TELEPORT_STEP_RETRY_TICKS = 60;
 
         private const long ROUTE_RETRY_WAIT_TICKS = 900; // 30 s cooldown before retrying a previously stalled walk
         internal const long ROUTE_STALL_NO_MOVE_TICKS = 450; // 15 s truly stationary before cancelling a walk
@@ -157,6 +158,8 @@ namespace FSO.Server.Servers.Lot.Domain
 
         // Nightclub JobLot partner state
         private short _nightclubPartnerObjId;
+        private long _lastTeleportStepTick;
+        private short _aheadDestinationId;
         private long _ncNextActionTick;
         private int _ncCycleStep;
         private int _ncLastDancePattern = -1;
@@ -1315,6 +1318,69 @@ namespace FSO.Server.Servers.Lot.Domain
             }
         }
 
+        /// <summary>
+        /// Keeps the partner close while the player is on the way to a station: back to the staff room when the player is in it,
+        /// and to the zone of the player as soon as they come out of a teleporter.
+        /// </summary>
+        public void SendNightclubPartnerAhead(VM lot, VMAvatar human, VMAvatar bot, Random rng, long simTick)
+        {
+            if (_activeServer != null || NightclubStaffRoute.NeedsClockIn(lot, bot)
+                || simTick - _lastTeleportStepTick < TELEPORT_STEP_RETRY_TICKS)
+                return;
+
+            var destination = NightclubStaffRoute.FindMeetingPoint(lot, human);
+            if (destination == null)
+            {
+                bool humanDances = human.GetPersonData(VMPersonDataVariable.OnlineJobID) == NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER;
+                var station = NightclubStaffRoute.PredictStation(lot, human, e => IsNightclubStation(e, humanDances));
+                if (station == null)
+                    return;
+                station = station.MultitileGroup?.GetInteractionGroupLeader(station) ?? station;
+                destination = FindNightclubStation(lot, station.GetValue(VMStackObjectVariable.GroupID), !humanDances);
+                if (destination == null)
+                    return;
+            }
+
+            if (lot.EODHost.AvatarToEOD.TryGetValue(bot.ObjectID, out var botServer) && botServer?.Object?.MultitileGroup != destination.MultitileGroup)
+            {
+                _lastTeleportStepTick = simTick;
+                lot.EODHost.ForceDisconnect(bot);
+                ClearRoute(bot.PersistID);
+                return;
+            }
+            if (!NpcAutonomyBrain.IsAvatarIdle(bot))
+                return;
+
+            // Once there, it steps out of the way of the teleporter.
+            if (!NightclubStaffRoute.TryGetTeleportStep(lot, bot, destination, out var step)
+                && (_aheadDestinationId == destination.ObjectID || !NightclubStaffRoute.TryGetWalkStep(lot, bot, destination, rng, out step)))
+                return;
+
+            _aheadDestinationId = step is VMNetGotoCmd ? destination.ObjectID : (short)0;
+            _lastTeleportStepTick = simTick;
+            lot.ForwardCommand(step);
+        }
+
+        private static bool IsNightclubStation(VMEntity entity, bool dancePlatform)
+        {
+            uint guid = (entity.MasterDefinition ?? entity.Object?.OBJ)?.GUID ?? 0;
+            return dancePlatform ? guid is GUID_NC_DANCE_RETRO or GUID_NC_DANCE_MODERN : guid == GUID_NC_DJ_STATION;
+        }
+
+        private static VMEntity FindNightclubStation(VM lot, short groupId, bool dancePlatform)
+        {
+            foreach (var ent in lot.Entities)
+            {
+                if (ent is not VMGameObject go || go.Dead || go.Position == LotTilePos.OUT_OF_WORLD || !IsNightclubStation(go, dancePlatform))
+                    continue;
+
+                var leader = go.MultitileGroup?.GetInteractionGroupLeader(go) ?? go;
+                if (!leader.Dead && leader.GetValue(VMStackObjectVariable.GroupID) == groupId)
+                    return leader;
+            }
+            return null;
+        }
+
         private void RouteNightclubPartnerBot(VM lot, VMEODServer humanServer, long simTick)
         {
             if (humanServer?.Object == null || humanServer.Object.Dead)
@@ -1323,28 +1389,7 @@ namespace FSO.Server.Servers.Lot.Domain
             short targetGroupId = humanServer.Object.GetValue(VMStackObjectVariable.GroupID);
             bool wantDancePlatform = _pluginId == PLUGIN_NC_DJ;
 
-            VMEntity partnerObj = null;
-            foreach (var ent in lot.Entities)
-            {
-                if (ent is not VMGameObject go || go.Dead || go.Position == LotTilePos.OUT_OF_WORLD)
-                    continue;
-                uint g = (go.MasterDefinition ?? go.Object?.OBJ)?.GUID ?? 0;
-                bool guidMatches = wantDancePlatform
-                    ? (g == GUID_NC_DANCE_RETRO || g == GUID_NC_DANCE_MODERN)
-                    : (g == GUID_NC_DJ_STATION);
-                if (!guidMatches)
-                    continue;
-
-                var leader = go.MultitileGroup?.GetInteractionGroupLeader(go) ?? go;
-                if (leader == null || leader.Dead)
-                    continue;
-                if (leader.GetValue(VMStackObjectVariable.GroupID) == targetGroupId)
-                {
-                    partnerObj = leader;
-                    break;
-                }
-            }
-
+            var partnerObj = FindNightclubStation(lot, targetGroupId, wantDancePlatform);
             if (partnerObj == null)
                 return;
 
@@ -1412,6 +1457,20 @@ namespace FSO.Server.Servers.Lot.Domain
                             _enRouteClaims.Remove(botId);
                             _stalledRoutes[botId] = (existingClaim.Retries, simTick);
                         }
+                    }
+                    continue;
+                }
+
+                // Outside until it clocks in (LotNpcManager sends it to the staff door during the intermission).
+                if (NightclubStaffRoute.NeedsClockIn(lot, bot))
+                    continue;
+
+                if (NightclubStaffRoute.TryGetTeleportStep(lot, bot, partnerObj, out var teleport))
+                {
+                    if (simTick - _lastTeleportStepTick >= TELEPORT_STEP_RETRY_TICKS && NpcAutonomyBrain.IsAvatarIdle(bot))
+                    {
+                        _lastTeleportStepTick = simTick;
+                        lot.ForwardCommand(teleport);
                     }
                     continue;
                 }
@@ -1697,6 +1756,8 @@ namespace FSO.Server.Servers.Lot.Domain
         public void Reset()
         {
             _activeServer = null;
+            _lastTeleportStepTick = 0;
+            _aheadDestinationId = 0;
             _tableObjId = 0;
             _humanInvokerObjId = 0;
             _pluginId = 0;

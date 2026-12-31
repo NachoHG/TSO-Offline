@@ -151,6 +151,7 @@ namespace FSO.SimAntics.NetPlay.Model.Commands
             }
 
             vm.Context.ObjectQueries.RegisterAvatarPersist(avatar, avatar.PersistID);
+            VMSoloCarpool.Rearm(vm, avatar);
             if (ActorUID == uint.MaxValue - 1)
             {
                 // Old code for the invisible "server" sim from sandbox server days.

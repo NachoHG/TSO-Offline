@@ -2380,7 +2380,7 @@ namespace FSO.Server.Servers.Lot.Domain
             {
                 if (avatar != null && avatar.PersistID != 0 && (ignoreKill || avatar.KillTimeout == -1))
                 {
-                    //the nightclub partner bot only borrows its job for the shift. it must never reach the database.
+                    //cooperative bots only borrow their job, grade, skills and friends for the shift. they must never reach the database.
                     if (JobLot && ((avatar.TSOState as VMTSOAvatarState)?.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc) ?? false)) continue;
                     SaveAvatar(avatar);
                 }
@@ -2892,6 +2892,16 @@ namespace FSO.Server.Servers.Lot.Domain
             VMDriver.EndRecord();
             LOG.Info("Lot with dbid = " + Context.DbId + " shutting down.");
 
+            //job lots are transient too, and their cooperative bots also need to be cleaned up.
+            try
+            {
+                NpcManager?.DespawnAllForShutdown(Lot);
+            }
+            catch (Exception e)
+            {
+                LOG.Warn(e, "Failed to despawn NPC neighbors during shutdown on lot " + Context.DbId);
+            }
+
             if (!TransientLot)
             {
                 if ((LotPersist.MoveFlags & LotMoveFlags.PermanentDelete) > 0)
@@ -2903,14 +2913,6 @@ namespace FSO.Server.Servers.Lot.Domain
                         var lotStr = LotPersist.lot_id.ToString("x8");
                         Directory.Delete(Path.Combine(Config.SimNFS, "Lots/" + lotStr + "/"), true);
                     }
-                }
-                try
-                {
-                    NpcManager?.DespawnAllForShutdown(Lot);
-                }
-                catch (Exception e)
-                {
-                    LOG.Warn(e, "Failed to despawn NPC neighbors during shutdown on lot " + Context.DbId);
                 }
                 try
                 {

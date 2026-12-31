@@ -92,57 +92,12 @@ namespace FSO.SoloOffline.Tests
             return container;
         }
 
-        private static LotNpcManager LoadNightclub(TestSqliteDbHelper db, Queue<Action> actions, out VM vm, out VMAvatar human, out VMAvatar partner)
+        private JobLotTestSession LoadNightclub(TestSqliteDbHelper db)
         {
-            HeadlessVmIntegrationTests.SeedTempNpcPool(db);
-            VM.UseWorld = false;
-            vm = new VM(new VMContext(null), new VMServerDriver(new VMTSOGlobalLinkStub()) { TicksPerPacket = 1 }, new VMNullHeadlineProvider());
-            vm.Init();
-            vm.SendCommand(new VMBlueprintRestoreCmd
-            {
-                JobLevel = 0,
-                XMLData = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Content", "Blueprints", "nightclub00_01.xml")),
-                FloorClipX = 8, FloorClipY = 8, FloorClipWidth = 48, FloorClipHeight = 48,
-                OffsetX = 7, OffsetY = 14, TargetSize = 77
-            });
-            vm.Tick();
-            vm.TSOState.Name = "{job:2:0}";
-            vm.TSOState.PropertyCategory = (byte)LotCategory.money;
-            vm.TSOState.Flags |= VMTSOLotStateFlags.SoloOffline;
-            vm.MyUID = uint.MaxValue - 1;
-            for (int t = 0; t < 20; t++) vm.Tick();
-
-            var state = HumanState(db, HUMAN);
-            state.OnlineJobID = NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ;
-            state.OnlineJobInfo ??= new Dictionary<short, VMTSOJobInfo>();
-            state.OnlineJobInfo[NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ] = new VMTSOJobInfo { StatusFlags = 1 };
-            vm.ForwardCommand(new VMNetSimJoinCmd { ActorUID = HUMAN, AvatarState = state });
-            for (int t = 0; t < 30; t++) vm.Tick();
-            human = vm.GetAvatarByPersist(HUMAN);
-            Assert.NotNull(human);
-
-            var config = new LotServerConfiguration
-            {
-                Archive = new ArchiveConfiguration
-                {
-                    Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
-                    SoloOffline = new SoloOfflineConfig { Enabled = true, EnableNpcNeighbors = true, EnableCoopBots = true }
-                }
-            };
-            var lotPersist = new DbLot { lot_id = 0x221, shard_id = 1, location = 0x221, category = LotCategory.money, name = "{job:2:0}", admit_mode = 4 };
-            var context = new LotContext { Id = 0x221, DbId = 0x221, ShardId = 1, Action = ClaimAction.LOT_HOST };
-            var npcManager = new LotNpcManager(db.DaFactory, new StubLotHost(), config, context, lotPersist,
-                isJobLot: true, isTransientLot: false, isUnownedLot: false,
-                HeadlessVmFixture.BuildAvatarState, (_, _) => { }, action => actions.Enqueue(action));
-
-            partner = null;
-            for (int t = 0; t < 300 && partner == null; t++)
-            {
-                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
-                partner = vm.Context.ObjectQueries.AvatarsByPersist.Values.FirstOrDefault(IsNpcAvatar);
-            }
-            Assert.NotNull(partner);
-            return npcManager;
+            var shift = JobLotTestSession.Start(_fixture.TempDir, db, Path.Combine(_fixture.TsoAssetsDir, "housedata", "blueprints", "nightclub00_00.xml"),
+                jobType: 2, lotGrade: 0, NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ, humanGrade: 1, startHour: 20);
+            Assert.True(shift.RunUntil(() => shift.Bots.Count == 1, 300));
+            return shift;
         }
 
         /// <summary>Makes the coordinator see the bot as standing still for 15 s on its way to the station, as when something blocks it.</summary>
@@ -186,7 +141,8 @@ namespace FSO.SoloOffline.Tests
         public void Headless_NightclubPartner_IsNeverWrittenToTheDatabase()
         {
             using var db = _fixture.CreateSeededLotDb(out _);
-            var npcManager = LoadNightclub(db, new Queue<Action>(), out var vm, out _, out var partner);
+            var shift = LoadNightclub(db);
+            var (vm, npcManager, partner) = (shift.Vm, shift.Npcs, shift.Bots[0]);
             var container = CreateContainer(vm, db, npcManager, jobLot: true);
 
             // Periodic autosave, then the save made while an avatar is leaving.
@@ -362,22 +318,39 @@ namespace FSO.SoloOffline.Tests
         }
 
         [Fact]
+        public void Headless_ClosingAJobLot_RemovesItsBots_EvenThoughItIsTransient()
+        {
+            using var db = _fixture.CreateSeededLotDb(out _);
+            var shift = LoadNightclub(db);
+            string storedJobs = JobLotTestSession.DescribeStoredJobs(db);
+            var container = CreateContainer(shift.Vm, db, shift.Npcs, jobLot: true);
+            Set(container, "TransientLot", true);
+            Set(container, "VMDriver", new VMServerDriver(new VMTSOGlobalLinkStub()));
+            Set(container, "Config", new LotServerConfiguration()); // no archive: the real clock file is never written
+
+            container.Shutdown();
+
+            Assert.Empty(shift.Bots);
+            Assert.Equal(storedJobs, JobLotTestSession.DescribeStoredJobs(db));
+        }
+
+        [Fact]
         public void Headless_NightclubPartnerThatCannotReachItsStation_WaitsBetweenAttempts()
         {
             using var db = _fixture.CreateSeededLotDb(out _);
-            var actions = new Queue<Action>();
-            var npcManager = LoadNightclub(db, actions, out var vm, out var human, out var partner);
+            var shift = LoadNightclub(db);
+            var (vm, npcManager, partner) = (shift.Vm, shift.Npcs, shift.Bots[0]);
             var djStation = vm.Entities.OfType<VMGameObject>().First(e => !e.Dead && e.Position != LotTilePos.OUT_OF_WORLD
                 && (e.MasterDefinition ?? e.Object?.OBJ)?.GUID == CoopBotCoordinator.GUID_NC_DJ_STATION);
             var djLeader = djStation.MultitileGroup?.GetInteractionGroupLeader(djStation) ?? djStation;
-            Assert.True(HeadlessVmIntegrationTests.DispatchFirstValidStationJoin(vm, human, djLeader, out string diag), diag);
 
             var coordinator = Get<CoopBotCoordinator>(npcManager, "_coopCoordinator");
             var attemptTicks = new List<int>();
             var seen = new HashSet<ushort>();
             for (int t = 0; t < 2500 && (attemptTicks.Count == 0 || t - attemptTicks[0] < 800); t++)
             {
-                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
+                shift.SendHumanToNightclubStation(djLeader);
+                shift.Run(1);
                 StallRoute(coordinator, partner.PersistID);
                 foreach (var action in BusyActions(partner))
                 {

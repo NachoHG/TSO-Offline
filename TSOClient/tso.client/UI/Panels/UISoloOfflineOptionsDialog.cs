@@ -122,7 +122,7 @@ namespace FSO.Client.UI.Panels
                 checkboxTex,
                 y,
                 "Bots cooperativos (habilidad y mesas)",
-                "Acompaña en estaciones de habilidad/dinero y completa Code Cracker, Pizzería, Laberinto 2P, Banda y Club Nocturno.",
+                "Acompaña en estaciones de habilidad/dinero y completa Code Cracker, Pizzería, Laberinto 2P, Banda, Club Nocturno y Fábrica de Robots.",
                 () => ApplyToggle(c => c.EnableCoopBots = !c.EnableCoopBots));
             y += CHECKBOX_STEP_Y;
 

@@ -172,11 +172,14 @@ namespace FSO.Server.Servers.Lot.Domain
         private readonly Dictionary<short, uint> _botOwnedStationLeaders = new();
         private readonly HashSet<short> _humanOwnedStationLeaders = new();
         private readonly CoopBotCoordinator _coopCoordinator = new();
+        private readonly JobLotBotCoordinator _jobBots = new();
         private readonly SocialSupportPlanner _socialSupport = new();
         private readonly NpcAutonomyBrain _brain = new();
         private readonly Random _rng = new();
         private readonly Random _bgRng = new();
 
+        private const int MAX_JOB_BOT_REPLACEMENTS = 2;
+        private const long CLOCK_IN_RETRY_TICKS = 90;
         private const long USABLE_OBJECT_COUNT_REFRESH_TICKS = 1800;
         private const long WAVE_CHANGE_MIN_TICKS = 150 * 45; // 45 TSO sim min
         private const long WAVE_CHANGE_MAX_TICKS = 150 * 90; // 90 TSO sim min
@@ -229,6 +232,9 @@ namespace FSO.Server.Servers.Lot.Domain
         private uint _humanActiveStationGuid;
         private CoopStationCategory _humanActiveStationCategory;
         private long _lastTempCoopSpawnTick;
+        private int _jobLotBotQuota;
+        private int _jobLotReplacements;
+        private long _lastClockInOrderTick;
         private bool _residentSpawnInFlight;
         private bool _residentPoolExhausted;
         private int _roundRobinIndex;
@@ -336,21 +342,27 @@ namespace FSO.Server.Servers.Lot.Domain
         private bool CanOperateOnLot(VM lot, int humanClientCount, bool isSpectatorMode)
         {
             if (!(_config.Archive?.IsSoloOffline ?? false)) return false;
-            if (humanClientCount != 1) return false;
+            if (!IsHumanCountAllowed(humanClientCount)) return false;
             if (isSpectatorMode) return false;
-            if (_isTransientLot || _isUnownedLot || _context.Action.IsCleanup()) return false;
+            if (_isUnownedLot || _context.Action.IsCleanup()) return false;
             if (_lotPersist == null) return false;
-            if (_isJobLot)
-                return IsNightclubJobLot(lot) && IsCoopBotsEnabled();
-            return true;
+            // JobLots are always transient, so the transient check has to know the kind of lot first.
+            if (!JobLotPolicy.IsLotTypeAllowed(_isTransientLot, _isJobLot, GetJobLotKind(lot))) return false;
+            return !_isJobLot || IsCoopBotsEnabled();
         }
 
-        private bool IsNightclubJobLot(VM lot)
+        private bool IsHumanCountAllowed(int humanClientCount)
         {
-            if (!_isJobLot) return false;
-            if (_lotPersist?.name != null && _lotPersist.name.StartsWith("{job:2:", StringComparison.OrdinalIgnoreCase))
-                return true;
-            return lot?.EODHost?.GetFirstHandler<VMEODNightclubControllerPlugin>() != null;
+            return _isJobLot ? JobLotPolicy.AreJobBotsAllowed(humanClientCount) : humanClientCount == 1;
+        }
+
+        private JobLotKind GetJobLotKind(VM lot)
+        {
+            if (!_isJobLot) return JobLotKind.None;
+            var kind = JobLotPolicy.ParseKind(_lotPersist?.name);
+            if (kind == JobLotKind.None && lot?.EODHost?.GetFirstHandler<VMEODNightclubControllerPlugin>() != null)
+                return JobLotKind.Nightclub;
+            return kind;
         }
 
         private bool IsResidentialLot()
@@ -465,10 +477,10 @@ namespace FSO.Server.Servers.Lot.Domain
 
             _simTicksElapsed += simTicksAdvanced;
 
-            // Dedicated minimal path for Nightclub JobLots: ONLY the 1 DJ <-> Dancer partner bot.
+            // Dedicated minimal path for JobLots: only the bots that cover the empty positions of the shift.
             if (_isJobLot)
             {
-                TickNightclubJobLot(lot);
+                TickJobLot(lot);
                 return;
             }
 
@@ -2452,6 +2464,7 @@ namespace FSO.Server.Servers.Lot.Domain
             lock (_residentOutfitSnapshots) _residentOutfitSnapshots.Remove(pid);
             _socialSupport.ClearForNpc(pid);
             _brain.ClearForNpc(pid);
+            _jobBots.ForgetBot(pid);
         }
 
         /// <param name="joinedHumanId">Avatar the player has just entered the lot with, or 0 when somebody left.</param>
@@ -2467,7 +2480,7 @@ namespace FSO.Server.Servers.Lot.Domain
                     ForgetNpc(kvp.Key);
             }
 
-            if (humanClientCount != 1)
+            if (!IsHumanCountAllowed(humanClientCount))
             {
                 RequestAllLeave(lot);
             }
@@ -2502,6 +2515,7 @@ namespace FSO.Server.Servers.Lot.Domain
             if (lot == null || lot.Aborting) return;
             if (_coopCoordinator.HasActiveSession)
                 _coopCoordinator.EndSession(lot, id => OnCoopBotReleased(lot, id));
+            _jobBots.EndSession(lot);
 
             foreach (var rec in _activeNpcs.Values)
             {
@@ -2533,6 +2547,10 @@ namespace FSO.Server.Servers.Lot.Domain
             _botOwnedStationLeaders.Clear();
             _humanOwnedStationLeaders.Clear();
             _coopCoordinator.Reset();
+            _jobBots.Reset();
+            _jobLotBotQuota = 0;
+            _jobLotReplacements = 0;
+            _lastClockInOrderTick = 0;
             _humanActiveStationGuid = 0;
             _humanActiveStationCategory = CoopStationCategory.None;
             _lastTempCoopSpawnTick = 0;
@@ -2605,6 +2623,10 @@ namespace FSO.Server.Servers.Lot.Domain
                 _coopCoordinator.EndSession(lot, null);
             else
                 _coopCoordinator.Reset();
+            _jobBots.EndSession(lot);
+            _jobLotBotQuota = 0;
+            _jobLotReplacements = 0;
+            _lastClockInOrderTick = 0;
             _humanActiveStationGuid = 0;
             _humanActiveStationCategory = CoopStationCategory.None;
             _lastTempCoopSpawnTick = 0;
@@ -3662,6 +3684,7 @@ namespace FSO.Server.Servers.Lot.Domain
         internal bool IsStationHumanOwned(short leaderId) => _humanOwnedStationLeaders.Contains(leaderId);
         internal bool HasActiveCoopSession => _coopCoordinator.HasActiveSession;
         internal int ActiveCoopAssignedBotCount => _coopCoordinator.AssignedBotCount;
+        internal JobLotBotCoordinator JobBots => _jobBots;
         public bool RequiresNormalSpeedLock => _coopCoordinator.RequiresNormalSpeedLock;
 
         public void OnHumanChat(uint senderUid, string message)
@@ -3669,20 +3692,9 @@ namespace FSO.Server.Servers.Lot.Domain
             _coopCoordinator.OnHumanChat(senderUid, message);
         }
 
-        private void TickNightclubJobLot(VM lot)
+        private void TickJobLot(VM lot)
         {
             VMAvatar humanAvatar = UpdateHumanIdleState(lot);
-            bool coopBotsEnabled = IsCoopBotsEnabled();
-
-            if (!coopBotsEnabled)
-            {
-                if (_coopCoordinator.HasActiveSession)
-                    _coopCoordinator.EndSession(lot, id => OnCoopBotReleased(lot, id));
-                DismissOrphanedTemporaryCoopBots(lot);
-                if (_activeNpcs.Count > 0)
-                    ReconcileDepartedNpcs(lot);
-                return;
-            }
 
             if (_activeNpcs.Count > 0)
             {
@@ -3699,20 +3711,47 @@ namespace FSO.Server.Servers.Lot.Domain
                 }
             }
 
-            // Proactively spawn 1 partner bot matching the human's complementary Nightclub role.
-            if (humanAvatar != null && _activeNpcs.Count == 0 && _simTicksElapsed >= 30)
+            switch (GetJobLotKind(lot))
             {
-                short humanJobId = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobID);
-                short partnerJobId = NightclubBotHelper.GetPartnerJobId(humanJobId);
-                if (partnerJobId > 0)
+                case JobLotKind.Nightclub:
+                    TickNightclubJobLot(lot, humanAvatar);
+                    break;
+                case JobLotKind.RobotFactory:
+                    TickRobotFactoryJobLot(lot);
+                    break;
+            }
+        }
+
+        private void TickNightclubJobLot(VM lot, VMAvatar humanAvatar)
+        {
+            var humanJobs = CollectActiveHumans(lot).Select(h => h.GetPersonData(VMPersonDataVariable.OnlineJobID)).ToList();
+            var (djBots, dancerBots) = JobLotPolicy.GetNightclubBots(
+                humanJobs.Count(j => j == NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ),
+                humanJobs.Count(j => j == NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER));
+            _jobLotBotQuota = djBots + dancerBots;
+
+            if (humanAvatar != null)
+            {
+                TrySpawnJobLotBot(
+                    lot,
+                    djBots > 0 ? NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ : NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER,
+                    humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobGrade));
+            }
+
+            // Ready in the staff room before the round starts, even if the player has not picked a station yet.
+            if (humanAvatar != null && _simTicksElapsed - _lastClockInOrderTick >= CLOCK_IN_RETRY_TICKS)
+            {
+                _lastClockInOrderTick = _simTicksElapsed;
+                foreach (var rec in _activeNpcs.Values.Where(r => !r.LeaveRequested))
                 {
-                    short humanJobGrade = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobGrade);
-                    int pendingCount;
-                    lock (_pendingSpawns) pendingCount = _pendingSpawns.Count;
-                    if (pendingCount == 0 && (_simTicksElapsed - _lastTempCoopSpawnTick) >= 30)
+                    var bot = lot.GetAvatarByPersist(rec.AvatarId);
+                    if (bot != null)
+                        _coopCoordinator.SendNightclubPartnerAhead(lot, humanAvatar, bot, _rng, _simTicksElapsed);
+                    if (NpcAutonomyBrain.IsAvatarIdle(bot)
+                        && NightclubStaffRoute.NeedsClockIn(lot, bot)
+                        && NightclubStaffRoute.TryGetClockInStep(lot, bot, _rng, out var clockIn))
                     {
-                        _lastTempCoopSpawnTick = _simTicksElapsed;
-                        BeginSpawnTemporaryCoopBot(lot, partnerJobId, humanJobGrade, allowWithoutActiveSession: true);
+                        lot.ForwardCommand(clockIn);
                     }
                 }
             }
@@ -3721,19 +3760,80 @@ namespace FSO.Server.Servers.Lot.Domain
                 lot,
                 humanAvatar,
                 _simTicksElapsed,
-                coopBotsEnabled,
+                true,
                 () => SelectCoopBotCandidates(lot),
                 botId => _activeNpcs.TryGetValue(botId, out var r) && !r.LeaveRequested,
                 botId => CancelCasualActionForCoopBot(lot, botId),
-                shortage =>
-                {
-                    if (humanAvatar == null) return;
-                    short hJob = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobID);
-                    short pJob = NightclubBotHelper.GetPartnerJobId(hJob);
-                    short hGrade = humanAvatar.GetPersonData(VMPersonDataVariable.OnlineJobGrade);
-                    RequestTemporaryCoopBotSpawns(lot, shortage, pJob > 0 ? pJob : (short?)null, pJob > 0 ? hGrade : (short?)null);
-                },
+                _ => { }, // the quota above already brings the partner
                 botId => OnCoopBotReleased(lot, botId));
+        }
+
+        private void TickRobotFactoryJobLot(VM lot)
+        {
+            if (!_jobBots.TryAttach(lot)) return;
+
+            int lotGrade = JobLotPolicy.ParseGrade(_lotPersist.name);
+            var humans = CollectActiveHumans(lot);
+            _jobLotBotQuota = JobLotPolicy.GetRequiredBots(JobLotKind.RobotFactory, lotGrade, humans.Count(h =>
+                h.GetPersonData(VMPersonDataVariable.OnlineJobID) == JobLotPolicy.JOB_ID_ROBOT_FACTORY
+                && h.GetPersonData(VMPersonDataVariable.OnlineJobGrade) >= lotGrade));
+
+            if (_jobBots.IsShiftOver(lot))
+            {
+                if (_activeNpcs.Values.Any(r => !r.LeaveRequested)) RequestAllLeave(lot);
+                return;
+            }
+
+            if (_jobBots.IsArrivalWindow(lot))
+            {
+                if (!_jobBots.IsRoundActive) DismissUnneededJobBots(lot);
+                TrySpawnJobLotBot(lot, JobLotPolicy.JOB_ID_ROBOT_FACTORY, lotGrade);
+            }
+
+            var bots = _activeNpcs.Values
+                .Where(r => !r.LeaveRequested)
+                .Select(r => lot.GetAvatarByPersist(r.AvatarId))
+                .Where(a => a != null && a.KillTimeout == -1 && !JobLotBotCoordinator.IsKilled(a))
+                .ToList();
+            _jobBots.Tick(lot, humans, bots, _simTicksElapsed, (uid, text) => SendNpcChatBubble(lot, uid, text));
+        }
+
+        /// <summary>During the intermission: bots killed on the belt go home to be replaced, and so do those over the quota.</summary>
+        private void DismissUnneededJobBots(VM lot)
+        {
+            var working = _activeNpcs.Values.Where(r => !r.LeaveRequested).ToList();
+            foreach (var rec in working.ToList())
+            {
+                var ava = lot.GetAvatarByPersist(rec.AvatarId);
+                if (ava == null || !JobLotBotCoordinator.IsKilled(ava) || _jobLotReplacements >= MAX_JOB_BOT_REPLACEMENTS) continue;
+                _jobLotReplacements++;
+                working.Remove(rec);
+                DismissJobBot(lot, rec);
+            }
+            foreach (var rec in working.Skip(_jobLotBotQuota))
+                DismissJobBot(lot, rec);
+        }
+
+        private static void DismissJobBot(VM lot, ActiveNpcRecord rec)
+        {
+            rec.LeaveRequested = true;
+            lot.ForwardCommand(new VMNetSimLeaveCmd { ActorUID = rec.AvatarId });
+        }
+
+        private void TrySpawnJobLotBot(VM lot, short jobId, int grade)
+        {
+            if (_simTicksElapsed < 30 || _simTicksElapsed - _lastTempCoopSpawnTick < 30) return;
+            int pending;
+            lock (_pendingSpawns) pending = _pendingSpawns.Count;
+            if (CountWorkingJobBots() + pending >= _jobLotBotQuota) return;
+
+            _lastTempCoopSpawnTick = _simTicksElapsed;
+            BeginSpawnTemporaryCoopBot(lot, jobId, grade);
+        }
+
+        private int CountWorkingJobBots()
+        {
+            return _activeNpcs.Values.Count(r => !r.LeaveRequested);
         }
 
         private void OnCoopBotReleased(VM lot, uint botId)
@@ -3742,7 +3842,7 @@ namespace FSO.Server.Servers.Lot.Domain
                 return;
 
             rec.NextDecisionSimTick = _simTicksElapsed + 90;
-            // On Nightclub JobLots keep the single partner bot ready across rounds until leaving the lot.
+            // On JobLots the bots stay ready across rounds until the shift ends or the player leaves.
             if (_isJobLot)
                 return;
 
@@ -3829,7 +3929,7 @@ namespace FSO.Server.Servers.Lot.Domain
             }
         }
 
-        private void RequestTemporaryCoopBotSpawns(VM lot, int shortage, short? overrideOnlineJobId = null, short? overrideOnlineJobGrade = null)
+        private void RequestTemporaryCoopBotSpawns(VM lot, int shortage)
         {
             if (shortage <= 0 || !IsCoopBotsEnabled() || !_coopCoordinator.HasActiveSession)
                 return;
@@ -3849,15 +3949,13 @@ namespace FSO.Server.Servers.Lot.Domain
             if (activeOrPendingTemp >= 3)
                 return;
 
-            BeginSpawnTemporaryCoopBot(lot, overrideOnlineJobId, overrideOnlineJobGrade);
+            BeginSpawnTemporaryCoopBot(lot);
         }
 
-        private void BeginSpawnTemporaryCoopBot(
-            VM lot,
-            short? overrideOnlineJobId = null,
-            short? overrideOnlineJobGrade = null,
-            bool allowWithoutActiveSession = false)
+        /// <param name="shiftJobId">On JobLots, the job the bot covers. 0 for the cooperative tables of ordinary lots.</param>
+        private void BeginSpawnTemporaryCoopBot(VM lot, short shiftJobId = 0, int shiftGrade = 0)
         {
+            var humanIds = CollectActiveHumans(lot).Select(h => h.PersistID).ToHashSet();
             HashSet<uint> excludedIds;
             lock (_pendingSpawns)
             {
@@ -3924,19 +4022,9 @@ namespace FSO.Server.Servers.Lot.Domain
                     state.Permissions = VMTSOAvatarPermissions.Visitor;
                     state.AvatarFlags &= ~(VMTSOAvatarFlags.CanBeRoommate | VMTSOAvatarFlags.Debug | VMTSOAvatarFlags.Mayor);
                     state.AvatarFlags |= VMTSOAvatarFlags.SoloOfflineNpc;
-                    if (overrideOnlineJobId.HasValue && overrideOnlineJobId.Value > 0)
-                    {
-                        state.OnlineJobID = overrideOnlineJobId.Value;
-                        state.OnlineJobInfo ??= new Dictionary<short, VMTSOJobInfo>();
-                        state.OnlineJobInfo[overrideOnlineJobId.Value] = new VMTSOJobInfo
-                        {
-                            Level = overrideOnlineJobGrade ?? 0,
-                            Experience = 0,
-                            SickDays = 0,
-                            StatusFlags = 1,
-                        };
-                    }
                     ClampArrivalMotives(state.MotiveData, _bgRng);
+                    if (shiftJobId > 0)
+                        JobLotPolicy.ApplyShiftProfile(state, shiftJobId, shiftGrade, humanIds, pool.Select(a => a.avatar_id));
 
                     _enqueueLotAction(() =>
                     {
@@ -3945,14 +4033,17 @@ namespace FSO.Server.Servers.Lot.Domain
                         {
                             if (lot == null || lot.Aborting || !IsCoopBotsEnabled())
                                 return;
-                            if (!allowWithoutActiveSession && !_coopCoordinator.HasActiveSession)
-                                return;
-                            if (allowWithoutActiveSession && _isJobLot && _activeNpcs.Count >= 1)
-                                return;
                             if (lot.GetAvatarByPersist(chosenId) != null)
                                 return;
-                            if (!allowWithoutActiveSession && _coopCoordinator.AssignedBotCount >= _coopCoordinator.RequiredBots)
+                            if (shiftJobId > 0)
+                            {
+                                if (CountWorkingJobBots() >= _jobLotBotQuota) return;
+                            }
+                            else if (!_coopCoordinator.HasActiveSession
+                                || _coopCoordinator.AssignedBotCount >= _coopCoordinator.RequiredBots)
+                            {
                                 return;
+                            }
 
                             _activeNpcs[chosenId] = new ActiveNpcRecord
                             {

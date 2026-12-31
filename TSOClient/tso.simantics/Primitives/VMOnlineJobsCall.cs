@@ -83,6 +83,9 @@ namespace FSO.SimAntics.Primitives
                     //0: prework, 1:afterwork, 2:intermission, 3:round
                     jobui.Mode = (VMTSOJobMode)context.Thread.TempRegisters[0];
                     break;
+                case VMOnlineJobsCallMode.SignalJobTypeChange:
+                    VMSoloCarpool.Rearm(context.VM, context.Caller as VMAvatar);
+                    break;
                 default:
                     break; 
             }

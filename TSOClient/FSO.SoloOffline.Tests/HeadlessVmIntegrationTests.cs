@@ -885,158 +885,163 @@ namespace FSO.SoloOffline.Tests
                 a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
         }
 
-        [Fact]
-        public void Headless_NightclubJobLot_SpawnsPartnerDancerOnMatchingGroupIDAndCleansUp()
+        private string JobBlueprint(string file) => Path.Combine(_fixture.TsoAssetsDir, "housedata", "blueprints", file);
+
+        private static bool IsClockedIn(VMAvatar avatar) => JobLotBotCoordinator.IsClockedIn(avatar);
+
+        /// <summary>
+        /// The four clubs the server really loads, as it loads them. 01 and 03 only connect the staff room to the floor through
+        /// teleporters, and from grade 1 a bot without the shift profile lost its grade when the first round was paid.
+        /// </summary>
+        [Theory]
+        [InlineData("nightclub00_00.xml", 0, 2, NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ, 1)]
+        [InlineData("nightclub01_00.xml", 3, 3, NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER, 0)]
+        [InlineData("nightclub02_00.xml", 7, 7, NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER, 2)]
+        [InlineData("nightclub03_00.xml", 7, 8, NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ, 3)]
+        public void Headless_NightclubJobLot_PartnerJoinsTheZoneGetsPaidAndKeepsItsGrade(string file, int lotGrade, int humanGrade, short humanJob, short zone)
         {
             _fixture.EnsureReady();
-            string bpPath = Path.Combine(AppContext.BaseDirectory, "Content", "Blueprints", "nightclub00_01.xml");
-            Assert.True(File.Exists(bpPath), $"Missing nightclub blueprint: {bpPath}");
-
             using var db = _fixture.CreateSeededLotDb(out _);
-            SeedTempNpcPool(db);
+            var shift = JobLotTestSession.Start(_fixture.TempDir, db, JobBlueprint(file), 2, lotGrade, humanJob, humanGrade, startHour: 20);
+            string storedJobs = JobLotTestSession.DescribeStoredJobs(db);
+            var vm = shift.Vm;
 
-            VM.UseWorld = false;
-            var driver = new VMServerDriver(new VMTSOGlobalLinkStub()) { TicksPerPacket = 1 };
-            var vm = new VM(new VMContext(null), driver, new VMNullHeadlineProvider());
-            vm.Init();
+            Assert.True(shift.RunUntil(() => shift.Bots.Count == 1, 300), "The partner never came to the transient lot.");
+            var bot = shift.Bots[0];
+            Assert.Equal(NightclubBotHelper.GetPartnerJobId(humanJob), JobLotTestSession.Job(bot));
+            Assert.Equal(humanGrade, JobLotTestSession.Grade(bot));
+            int startXp = bot.GetPersonData(VMPersonDataVariable.OnlineJobXP);
+            uint startBudget = ((VMTSOAvatarState)bot.TSOState).Budget.Value;
 
-            var floorClip = new Rectangle(8, 8, 56 - 8, 56 - 8);
-            vm.SendCommand(new VMBlueprintRestoreCmd
+            bool humanIsDj = humanJob == NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ;
+            var station = vm.Entities.OfType<VMGameObject>()
+                .Where(e => !e.Dead && e.Position != LotTilePos.OUT_OF_WORLD && (humanIsDj
+                    ? (e.MasterDefinition ?? e.Object.OBJ).GUID == GUID_NC_DJ_STATION
+                    : e.Object.Resource.MainIff.Filename == "oj-platform.iff"))
+                .Select(e => e.MultitileGroup?.GetInteractionGroupLeader(e) ?? e)
+                .First(e => e.GetValue(VMStackObjectVariable.GroupID) == zone);
+
+            // Normally the partner is in place before round 1. If the walk took too long, a stand-in keeps its spot until the
+            // next intermission, as with any late worker, so there is a second chance.
+            short? botZone = null;
+            void Play()
             {
-                JobLevel = 0,
-                XMLData = File.ReadAllBytes(bpPath),
-                FloorClipX = floorClip.X,
-                FloorClipY = floorClip.Y,
-                FloorClipWidth = floorClip.Width,
-                FloorClipHeight = floorClip.Height,
-                OffsetX = 7,
-                OffsetY = 14,
-                TargetSize = 77
-            });
-            vm.Tick();
-            vm.TSOState.Name = "{job:2:0}";
-            vm.TSOState.PropertyCategory = (byte)LotCategory.money;
-            vm.TSOState.Flags |= VMTSOLotStateFlags.SoloOffline;
-            vm.AllowSpeedControl = true;
-            vm.SpeedMultiplier = 1;
-            vm.MyUID = uint.MaxValue - 1;
-            for (int t = 0; t < 20; t++) vm.Tick();
+                shift.SendHumanToNightclubStation(station);
+                if (botZone == null && vm.EODHost.AvatarToEOD.TryGetValue(bot.ObjectID, out var server))
+                    botZone = server.Object.GetValue(VMStackObjectVariable.GroupID);
+            }
+            bool PlayUntil(VMTSOJobMode mode) => shift.RunUntil(() => { Play(); return vm.TSOState.JobUI?.Mode == mode; }, 12000);
 
-            // Join human avatar as Nightclub DJ (job 4, grade 0, validated worker).
-            using (var da = db.DaFactory.Get())
+            Assert.True(PlayUntil(VMTSOJobMode.Round));
+            if (botZone == null) Assert.True(PlayUntil(VMTSOJobMode.Intermission) && PlayUntil(VMTSOJobMode.Round));
+            Assert.Equal(zone, botZone);
+            Assert.True(shift.Human.Thread.EODConnection != null, "The player never got to the station.");
+
+            // The round is paid and the next one starts.
+            Assert.True(PlayUntil(VMTSOJobMode.Intermission) && PlayUntil(VMTSOJobMode.Round));
+            shift.Run(300, Play);
+            Assert.Same(bot, Assert.Single(shift.Bots));
+            Assert.Equal(humanGrade, JobLotTestSession.Grade(bot));
+            Assert.True(IsClockedIn(bot));
+            Assert.True(bot.GetPersonData(VMPersonDataVariable.OnlineJobXP) > startXp, "The partner did not earn experience.");
+            Assert.True(((VMTSOAvatarState)bot.TSOState).Budget.Value > startBudget, "The partner was not paid.");
+
+            shift.Npcs.DespawnAllForShutdown(vm);
+            Assert.Empty(shift.Bots);
+            Assert.Equal(0, shift.SaveCalls);
+            Assert.Equal(storedJobs, JobLotTestSession.DescribeStoredJobs(db));
+        }
+
+        [Theory]
+        [InlineData(0, 2)]
+        [InlineData(5, 2)]
+        [InlineData(10, 3)]
+        public void Headless_RobotFactory_BotsWorkTwoRoundsAndKeepTheirGrade(int grade, int expectedBots)
+        {
+            _fixture.EnsureReady();
+            using var db = _fixture.CreateSeededLotDb(out _);
+            var shift = JobLotTestSession.Start(_fixture.TempDir, db, JobBlueprint($"robotfactory{grade:00}_00.xml"), 0, grade,
+                JobLotPolicy.JOB_ID_ROBOT_FACTORY, grade, startHour: 9);
+            string storedJobs = JobLotTestSession.DescribeStoredJobs(db);
+            var work = shift.Npcs.JobBots;
+            int[] robotsByRound = [0, 0];
+            var jobs = new HashSet<FactoryActionKind>();
+            bool sharedTarget = false;
+
+            for (int round = 0; round < 2; round++)
             {
-                var ava = da.Avatars.Get(HeadlessVmFixture.HUMAN_VISITOR_ID);
-                var user = da.Users.GetById(ava.user_id);
-                var state = HeadlessVmFixture.BuildAvatarState(ava, user, [], [], [], []);
-                state.OnlineJobID = NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ;
-                state.OnlineJobInfo ??= new Dictionary<short, VMTSOJobInfo>();
-                state.OnlineJobInfo[NightclubBotHelper.JOB_ID_NIGHTCLUB_DJ] = new VMTSOJobInfo
+                Assert.True(shift.RunUntil(() => work.IsRoundActive, 4000), $"Round {round + 1} never started.");
+                shift.Run(30);
+                Assert.Equal(expectedBots, shift.Bots.Count);
+                Assert.All(shift.Bots, b =>
                 {
-                    Level = 0,
-                    Experience = 0,
-                    SickDays = 0,
-                    StatusFlags = 1,
-                };
-                state.AvatarFlags &= ~VMTSOAvatarFlags.SoloOfflineNpc;
-                vm.ForwardCommand(new VMNetSimJoinCmd
-                {
-                    ActorUID = HeadlessVmFixture.HUMAN_VISITOR_ID,
-                    AvatarState = state
+                    Assert.Equal(JobLotPolicy.JOB_ID_ROBOT_FACTORY, JobLotTestSession.Job(b));
+                    Assert.Equal(grade, JobLotTestSession.Grade(b));
+                    Assert.True(IsClockedIn(b), $"{b.Name} did not clock in for round {round + 1}.");
                 });
-            }
-            for (int t = 0; t < 30; t++) vm.Tick();
 
-            var human = vm.GetAvatarByPersist(HeadlessVmFixture.HUMAN_VISITOR_ID);
-            Assert.NotNull(human);
-
-            var jobLotPersist = new DbLot
-            {
-                lot_id = 0x221,
-                shard_id = 1,
-                location = 0x221,
-                category = LotCategory.money,
-                name = "{job:2:0}",
-                admit_mode = 4
-            };
-            var config = new LotServerConfiguration
-            {
-                Archive = new ArchiveConfiguration
+                // The player only watches: everything produced is the bots' work.
+                shift.RunUntil(() =>
                 {
-                    Flags = ArchiveConfigFlags.Offline | ArchiveConfigFlags.SoloOffline,
-                    SoloOffline = new SoloOfflineConfig
+                    robotsByRound[round] = Math.Max(robotsByRound[round], work.RobotsCompleted);
+                    var targets = new List<short>();
+                    foreach (var bot in shift.Bots)
                     {
-                        Enabled = true,
-                        EnableNpcNeighbors = true,
-                        EnableCoopBots = true,
-                        EnableLotOwnerNpcs = true,
+                        if (!work.TryGetOrder(bot.PersistID, out var kind, out short target)) continue;
+                        jobs.Add(kind);
+                        if (kind != FactoryActionKind.LeaveBelt) targets.Add(target);
                     }
-                }
-            };
-            var context = new LotContext
-            {
-                Id = 0x221,
-                DbId = 0x221,
-                ShardId = 1,
-                Action = ClaimAction.LOT_HOST
-            };
-            var actions = new Queue<Action>();
-            int saveCalls = 0;
-            var npcManager = new LotNpcManager(
-                db.DaFactory,
-                new StubLotHost(),
-                config,
-                context,
-                jobLotPersist,
-                isJobLot: true,
-                isTransientLot: false,
-                isUnownedLot: false,
-                HeadlessVmFixture.BuildAvatarState,
-                (_, _) => saveCalls++,
-                action => actions.Enqueue(action));
-
-            // Wait for proactive partner bot spawn and verify complementary Dancer job ID.
-            VMAvatar partnerBot = null;
-            for (int t = 0; t < 120; t++)
-            {
-                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
-                partnerBot = vm.Context.ObjectQueries.AvatarsByPersist.Values
-                    .FirstOrDefault(a => a.PersistID != human.PersistID
-                        && a.TSOState is VMTSOAvatarState tso
-                        && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
-                if (partnerBot != null) break;
-            }
-            Assert.NotNull(partnerBot);
-            Assert.Equal(NightclubBotHelper.JOB_ID_NIGHTCLUB_DANCER, partnerBot.GetPersonData(VMPersonDataVariable.OnlineJobID));
-
-            // Human joins a DJ Station; verify bot routes to the matching GroupID Dance Platform.
-            var djStation = vm.Entities.OfType<VMGameObject>()
-                .FirstOrDefault(e => !e.Dead && e.Position != LotTilePos.OUT_OF_WORLD && ((e.MasterDefinition ?? e.Object?.OBJ)?.GUID ?? 0) == GUID_NC_DJ_STATION);
-            Assert.NotNull(djStation);
-            var djLeader = djStation.MultitileGroup?.GetInteractionGroupLeader(djStation) ?? djStation;
-            short targetGroup = djLeader.GetValue(VMStackObjectVariable.GroupID);
-
-            Assert.True(DispatchFirstValidStationJoin(vm, human, djLeader, out string djDiag), $"Could not join DJ station: {djDiag}");
-
-            VMEODDancePlatformPlugin botDancePlugin = null;
-            for (int t = 0; t < 1800; t++)
-            {
-                HeadlessVmFixture.DrainAndTick(vm, npcManager, actions, ticks: 1);
-                if (vm.EODHost != null && vm.EODHost.AvatarToEOD.TryGetValue(partnerBot.ObjectID, out var botSrv)
-                    && botSrv?.Handler is VMEODDancePlatformPlugin dp)
-                {
-                    botDancePlugin = dp;
-                    break;
-                }
+                    sharedTarget |= targets.Distinct().Count() != targets.Count;
+                    return !work.IsRoundActive;
+                }, 20000);
             }
 
-            Assert.True(botDancePlugin != null, $"Partner Dancer bot never joined Dance Platform for group {targetGroup} (human DJ diag: {djDiag}).");
-            Assert.Equal(targetGroup, botDancePlugin.GroupID);
+            Assert.All(robotsByRound, robots => Assert.True(robots >= 2, $"Robots by round: {string.Join(", ", robotsByRound)}"));
+            Assert.False(sharedTarget, "Two bots went for the same object.");
+            Assert.Superset(new HashSet<FactoryActionKind>
+            {
+                FactoryActionKind.Activate, FactoryActionKind.Diagnose, FactoryActionKind.GetTool, FactoryActionKind.Repair
+            }, jobs);
+            Assert.Equal(1, shift.Vm.SpeedMultiplier);
+            Assert.False(shift.Npcs.RequiresNormalSpeedLock);
 
-            // Shutdown on JobLot cleans up bot & EOD without overwriting DB via _saveAvatars.
-            npcManager.DespawnAllForShutdown(vm);
-            Assert.Equal(0, saveCalls);
-            Assert.DoesNotContain(vm.Context.ObjectQueries.AvatarsByPersist.Values, a =>
-                a.TSOState is VMTSOAvatarState tso && tso.Flags.HasFlag(VMTSOAvatarFlags.SoloOfflineNpc));
+            shift.Npcs.DespawnAllForShutdown(shift.Vm);
+            Assert.Empty(shift.Bots);
+            Assert.Equal(0, work.ActiveOrderCount);
+            Assert.Equal(0, shift.SaveCalls);
+            Assert.Equal(storedJobs, JobLotTestSession.DescribeStoredJobs(db));
+        }
+
+        [Fact]
+        public void Headless_RobotFactory_BotsWaitForTheIntermission_AndLeaveWhenASecondPlayerJoins()
+        {
+            _fixture.EnsureReady();
+            using var db = _fixture.CreateSeededLotDb(out _);
+            var shift = JobLotTestSession.Start(_fixture.TempDir, db, JobBlueprint("robotfactory01_00.xml"), 0, 1,
+                JobLotPolicy.JOB_ID_ROBOT_FACTORY, 1, startHour: 9);
+            var work = shift.Npcs.JobBots;
+            Assert.True(shift.RunUntil(() => shift.Bots.Count == 2, 600));
+
+            // Turning the option off empties the factory. Turned on again with the round started, the door is closed until the next one.
+            shift.SoloConfig.EnableCoopBots = false;
+            Assert.True(shift.RunUntil(() => shift.Bots.Count == 0, 1200), "Bots stayed with the option off.");
+            shift.Run(2500);
+            shift.SoloConfig.EnableCoopBots = true;
+            shift.Run(300);
+            Assert.True(work.IsRoundActive);
+            Assert.Empty(shift.Bots);
+
+            Assert.True(shift.RunUntil(() => shift.Bots.Count == 2, 20000));
+            Assert.True(work.IsArrivalWindow(shift.Vm));
+            Assert.True(shift.RunUntil(() => !work.IsRoundActive, 2000));
+            Assert.True(shift.RunUntil(() => work.IsRoundActive, 4000));
+            Assert.All(shift.Bots, b => Assert.True(IsClockedIn(b)));
+
+            shift.ClientCount = 2;
+            shift.Npcs.OnHumanCountChanged(shift.Vm, 2);
+            Assert.True(shift.RunUntil(() => shift.Bots.Count == 0, 1200), "Bots stayed with two players.");
+            Assert.Equal(0, work.ActiveOrderCount);
+            Assert.Equal(0, shift.SaveCalls);
         }
 
         [Fact]
